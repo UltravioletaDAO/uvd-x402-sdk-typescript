@@ -165,8 +165,8 @@ export interface LifecyclePaymentInfo {
   /**
    * 32-byte hex on the wire; uint256 in the signature. Read by
    * `canonicalEscrowSalt`: a number is accepted only up to 2**53 - 1 (a real
-   * salt as a JSON number was already rounded), and a string of only decimal
-   * digits with no 0x is refused (decimal or hex is not guessed).
+   * salt as a JSON number was already rounded), and a string with no 0x is
+   * refused, hex letters or not (decimal or hex is not guessed).
    */
   salt: string | number | bigint;
 }
@@ -268,8 +268,8 @@ export interface BuildLifecycleAuthParams extends LifecycleTypedDataParams {
  * Read with {@link canonicalEscrowSalt}, the one criterion of every salt
  * reader in this SDK: the order signs the integer of the same canonical salt
  * that `AdvancedEscrowClient` sends and `computeEscrowNonce` hashes. A string
- * of only decimal digits with no 0x is refused there; it used to be signed as
- * hex here while the client hashed it as decimal.
+ * with no 0x is refused there, hex letters or not; `"12345"` used to be signed
+ * as hex here while the client hashed it as decimal.
  */
 function saltToBigInt(salt: unknown): bigint {
   return BigInt(canonicalEscrowSalt(salt));

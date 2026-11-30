@@ -7480,7 +7480,7 @@ export interface AdvancedPaymentInfo {
    * bytes32 on the wire, uint256 in the struct. Every method of
    * {@link AdvancedEscrowClient} reads it through `canonicalEscrowSalt` and
    * sends it as `0x` + 64 lowercase hex digits, whatever form it was given in;
-   * a string of only decimal digits with no 0x is refused, not guessed.
+   * a string with no 0x is refused, not guessed.
    */
   salt: string;
 }
@@ -7969,7 +7969,7 @@ export class AdvancedEscrowClient {
    * @param tier - Task tier determines timing parameters
    * @param salt - Random salt (auto-generated if not provided). Returned in
    *   its canonical form, `0x` + 64 lowercase hex digits: `0x5eedc0de` comes
-   *   back left-padded, and a string of only decimal digits with no 0x throws
+   *   back left-padded, and a string with no 0x throws
    *   (`canonicalEscrowSalt`).
    */
   buildPaymentInfo(

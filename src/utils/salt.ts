@@ -17,13 +17,15 @@
  *   could not go out.
  *
  * Every reader now goes through {@link canonicalEscrowSalt}: one criterion,
- * one form, `0x` + 64 lowercase hex digits. The integer is the same one it
- * always was for every input that already worked, so a digest or a nonce
- * computed from a canonical salt does not move.
+ * one form, `0x` + 64 lowercase hex digits. A `0x`-hex string, a safe number
+ * or a bigint is read as the same integer every reader already gave it, so a
+ * digest or a nonce computed from such a salt does not move. A string with no
+ * `0x` is refused instead of read: the readers did not agree on it (`"12345"`
+ * above; ethers in `AdvancedEscrowClient` read `"0b101"` as binary 5, the
+ * other two as hex 0xb101).
  */
 
 import { X402Error } from '../types';
-import { inexactNumberMessage } from './uint';
 
 /** Width of the salt: a `bytes32` on the wire, a `uint256` in the struct. */
 const SALT_BYTES = 32;
@@ -31,7 +33,6 @@ const SALT_HEX_DIGITS = SALT_BYTES * 2;
 const UINT256_LIMIT = 1n << 256n;
 
 const HEX_DIGITS = /^[0-9a-fA-F]+$/;
-const DECIMAL_DIGITS = /^[0-9]+$/;
 
 function shown(value: unknown): string {
   if (typeof value === 'string') return JSON.stringify(value);
@@ -58,14 +59,16 @@ function padded(digits: string): string {
  *   `JSON.parse` before it got here, and is refused naming
  *   `Number.MAX_SAFE_INTEGER`);
  * - 1 to 32 bytes (`Uint8Array`, `Buffer`), big-endian;
- * - a hex string, with `0x`/`0X` or without it, of 1 to 64 digits in any
+ * - a hex string that starts with `0x` (or `0X`), of 1 to 64 digits in any
  *   case. A short or odd one is left-padded: `0xabc` is the integer 0xabc,
  *   the same one ethers and the contract read.
  *
  * Refused, with `INVALID_CONFIG`:
- * - a string of ONLY decimal digits with no `0x`. `"12345"` is 12345 in
- *   decimal and 74565 in hex, and this SDK used to read it both ways. It is
- *   not guessed: write it as `0x`-hex, or pass a bigint;
+ * - any string with no `0x`, with hex letters or not. `"12345"` is 12345 in
+ *   decimal and 74565 in hex, and this SDK used to read it both ways; and
+ *   whether a random salt happens to be written with only decimal digits is
+ *   chance, so the rule does not look at the digits. It is not guessed:
+ *   write it as `0x`-hex, or pass a bigint. Same rule as the Python SDK;
  * - more than 32 bytes: over 64 hex digits (leading zeros included), more
  *   than 32 bytes, or a bigint of 2**256 or more. Truncating it would sign
  *   another salt;
@@ -88,7 +91,14 @@ export function canonicalEscrowSalt(salt: unknown, field = 'paymentInfo.salt'): 
   if (typeof salt === 'number') {
     if (Number.isSafeInteger(salt) && salt >= 0) return padded(salt.toString(16));
     if (Number.isInteger(salt) && salt > 0) {
-      throw new X402Error(inexactNumberMessage(field, salt), 'INVALID_CONFIG');
+      // Not `inexactNumberMessage`: its remedy includes decimal strings, and a
+      // salt string with no 0x is refused here.
+      throw refuse(
+        field,
+        `is the JSON number ${String(salt)}, larger in magnitude than Number.MAX_SAFE_INTEGER ` +
+          '(2**53 - 1): JSON.parse has already rounded it, and hashing it would hash a different ' +
+          'salt than the one that was written. Send the salt as a 0x-hex string (or a bigint)'
+      );
     }
     throw refuse(field, `must be a non-negative integer, got ${shown(salt)}`);
   }
@@ -103,18 +113,22 @@ export function canonicalEscrowSalt(salt: unknown, field = 'paymentInfo.salt'): 
 
   if (typeof salt === 'string') {
     const text = salt.trim();
-    const prefixed = text.startsWith('0x') || text.startsWith('0X');
-    const digits = prefixed ? text.slice(2) : text;
-    if (digits === '') throw refuse(field, `is empty: ${shown(salt)}`);
-    if (!HEX_DIGITS.test(digits)) throw refuse(field, `is not hex: ${shown(salt)}`);
-    if (!prefixed && DECIMAL_DIGITS.test(digits)) {
+    if (text === '') throw refuse(field, `is empty: ${shown(salt)}`);
+    // With no 0x the SDK does not guess, letters or not: whether a given
+    // random salt is written with only decimal digits is chance, so a rule
+    // that looked at them would refuse some salts and read others. The
+    // Python SDK applies the same rule.
+    if (!text.startsWith('0x') && !text.startsWith('0X')) {
       throw refuse(
         field,
-        `is ${shown(salt)}: only decimal digits and no 0x, so it is one integer read as ` +
-          'decimal and another read as hex, and the SDK does not guess. Write it as 0x-hex ' +
-          '(the bytes32 the escrow wire carries) or pass a bigint'
+        `is ${shown(salt)}: a salt string must start with 0x. Without it the SDK does not ` +
+          'guess hex or decimal ("12345" is 12345 in decimal and 74565 in hex), even when it ' +
+          'has hex letters. Write it as 0x-hex (the bytes32 the escrow wire carries) or pass a bigint'
       );
     }
+    const digits = text.slice(2);
+    if (digits === '') throw refuse(field, `is empty: ${shown(salt)}`);
+    if (!HEX_DIGITS.test(digits)) throw refuse(field, `is not hex: ${shown(salt)}`);
     if (digits.length > SALT_HEX_DIGITS) {
       throw refuse(
         field,

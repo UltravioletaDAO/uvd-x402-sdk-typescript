@@ -400,16 +400,21 @@ describe('the lifecycle order with a real 32-byte salt', () => {
     expect(() => buildLifecycleTypedData({ ...ORDER, paymentInfo })).toThrow(/paymentInfo\.salt/);
   });
 
-  it('as a DECIMAL string: refused, because a salt string of only digits with no 0x is not guessed', () => {
+  it('as a DECIMAL string: refused, because a salt string with no 0x is not guessed', () => {
     const error = caught(() =>
       buildLifecycleTypedData({ ...ORDER, paymentInfo: { ...PI, salt: REAL_SALT_DIGITS } })
     );
     expect(error.code).toBe('INVALID_CONFIG');
-    expect(error.message).toContain('only decimal digits and no 0x');
+    expect(error.message).toContain('must start with 0x');
   });
 
-  it('64 hex digits without 0x is still the bytes32 it always was', () => {
-    const doc = buildLifecycleTypedData({ ...ORDER, paymentInfo: { ...PI, salt: 'ab'.repeat(32) } });
+  it('64 hex digits without 0x: refused too, letters or not; with 0x it is the same bytes32', () => {
+    const error = caught(() =>
+      buildLifecycleTypedData({ ...ORDER, paymentInfo: { ...PI, salt: 'ab'.repeat(32) } })
+    );
+    expect(error.code).toBe('INVALID_CONFIG');
+    expect(error.message).toContain('must start with 0x');
+    const doc = buildLifecycleTypedData({ ...ORDER, paymentInfo: { ...PI, salt: `0x${'ab'.repeat(32)}` } });
     expect(digestOf(doc)).toBe(PY_REAL_SALT_DIGEST);
   });
 

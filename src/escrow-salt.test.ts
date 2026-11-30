@@ -77,13 +77,12 @@ describe('canonicalEscrowSalt: each input form', () => {
     ['a 78-digit int (bigint 2**256 - 1)', MAX, `0x${'f'.repeat(64)}`],
     ['32 bytes', new Uint8Array(32).fill(0xab), AB32],
     ['2 bytes, big-endian', new Uint8Array([0x30, 0x39]), hex64('3039')],
+    ['2 bytes under 0x10: each byte keeps its two digits', new Uint8Array([0x01, 0x02]), hex64('0102')],
     ['a Buffer', Buffer.from('3039', 'hex'), hex64('3039')],
     ['a short hex', '0x5eedc0de', hex64('5eedc0de')],
     ['an odd hex', '0xabc', hex64('abc')],
     ['a 64-digit hex', AB32, AB32],
     ['a 64-digit hex in capitals, with 0X', `0X${'AB'.repeat(32)}`, AB32],
-    ['a 64-digit hex with no 0x (it has letters)', 'ab'.repeat(32), AB32],
-    ['a one-letter hex with no 0x', 'f', hex64('f')],
     ['0x0', '0x0', hex64('0')],
     ['spaces and a newline around', `  0xabc  ${NEWLINE}`, hex64('abc')],
   ])('%s', (_label, salt, expected) => {
@@ -95,16 +94,18 @@ describe('canonicalEscrowSalt: each input form', () => {
   });
 
   it.each<[string, unknown, RegExp]>([
-    ['only decimal digits with no 0x (12345)', '12345', /only decimal digits and no 0x/],
-    ['only decimal digits, 78 of them (2**256 - 1 in decimal)', MAX.toString(), /only decimal digits and no 0x/],
-    ['only decimal digits, exactly 64', '1'.repeat(64), /only decimal digits and no 0x/],
-    ['only decimal digits with spaces around', ' 12345 ', /only decimal digits and no 0x/],
+    ['only decimal digits with no 0x (12345)', '12345', /must start with 0x/],
+    ['only decimal digits, 78 of them (2**256 - 1 in decimal)', MAX.toString(), /must start with 0x/],
+    ['only decimal digits, exactly 64', '1'.repeat(64), /must start with 0x/],
+    ['only decimal digits with spaces around', ' 12345 ', /must start with 0x/],
+    ['64 hex digits with letters and no 0x', 'ab'.repeat(32), /must start with 0x/],
+    ['one hex letter and no 0x', 'f', /must start with 0x/],
+    ['a binary literal (ethers read 0b101 as 5)', '0b101', /must start with 0x/],
     ['more than 32 bytes: 65 hex digits', `0x1${'0'.repeat(64)}`, /more than 32 bytes: 65 hex digits/],
     ['more than 32 bytes, the extra digits being leading zeros', `0x00${'ab'.repeat(32)}`, /more than 32 bytes: 66 hex digits/],
-    ['more than 32 bytes with no 0x', `a${'0'.repeat(64)}`, /more than 32 bytes: 65 hex digits/],
     ['33 bytes', new Uint8Array(33), /more than 32 bytes: got 33/],
     ['a bigint of 2**256', 1n << 256n, /more than 32 bytes/],
-    ['a number past 2**53 - 1 (JSON.parse rounded it)', JSON.parse(MAX.toString()), /MAX_SAFE_INTEGER/],
+    ['a number past 2**53 - 1 (JSON.parse rounded it)', JSON.parse(MAX.toString()), /MAX_SAFE_INTEGER.*Send the salt as a 0x-hex string/],
     ['an empty string', '', /is empty/],
     ['0x alone', '0x', /is empty/],
     ['only spaces', '   ', /is empty/],
@@ -116,9 +117,9 @@ describe('canonicalEscrowSalt: each input form', () => {
     ['Infinity', Infinity, /non-negative integer/],
     ['not hex', '0xzz', /is not hex/],
     ['a space inside', '0xab cd', /is not hex/],
-    ['a sign before 0x', '-0x1', /is not hex/],
+    ['a sign before 0x', '-0x1', /must start with 0x/],
     ['a sign after 0x', '0x-1', /is not hex/],
-    ['full-width characters', '０ｘ１２', /is not hex/],
+    ['full-width characters', '０ｘ１２', /must start with 0x/],
     ['null', null, /must be a bytes32/],
     ['undefined', undefined, /must be a bytes32/],
     ['an array of numbers', [0x30, 0x39], /must be a bytes32/],
@@ -133,6 +134,7 @@ describe('canonicalEscrowSalt: each input form', () => {
 
   it('names the field it is given', () => {
     expect(caught(() => canonicalEscrowSalt('12345', 'payment_info.salt')).message.startsWith('payment_info.salt ')).toBe(true);
+    expect(caught(() => canonicalEscrowSalt(2 ** 60, 'payment_info.salt')).message.startsWith('payment_info.salt ')).toBe(true);
   });
 
   it('is part of the public API, the same function', () => {
@@ -248,8 +250,9 @@ describe('one escrow, one nonce: every path reads the salt the same way', () => 
   // Each group is ONE salt written in different forms.
   const GROUPS: Array<[string, string, unknown[]]> = [
     ['12345', hex64('3039'), [12345, 12345n, '0x3039', '0X3039', hex64('3039'), new Uint8Array([0x30, 0x39])]],
-    ['0xab*32', AB32, [AB32, `0X${'AB'.repeat(32)}`, 'ab'.repeat(32), BigInt(AB32), new Uint8Array(32).fill(0xab)]],
-    ['0x5eedc0de', hex64('5eedc0de'), ['0x5eedc0de', '0x05eedc0de', '5eedc0de', 0x5eedc0de]],
+    ['0xab*32', AB32, [AB32, `0X${'AB'.repeat(32)}`, BigInt(AB32), new Uint8Array(32).fill(0xab)]],
+    ['0x5eedc0de', hex64('5eedc0de'), ['0x5eedc0de', '0x05eedc0de', 0x5eedc0de]],
+    ['0x0102', hex64('0102'), [new Uint8Array([0x01, 0x02]), '0x102', 0x0102, 258n]],
   ];
 
   for (const [name, canonical, forms] of GROUPS) {
@@ -282,12 +285,16 @@ describe('one escrow, one nonce: every path reads the salt the same way', () => 
     );
   }
 
-  it('a salt of only decimal digits with no 0x is refused by every path, and nothing is signed or sent', async () => {
+  it.each([
     // 2.116.0: computeEscrowNonce hashed 0x12345, the client hashed 0x3039 and
-    // the lifecycle order signed 74565. Now none of them guesses.
-    const salt = '12345';
-    expect(caught(() => preauthNonce(salt)).message).toMatch(/^paymentInfo\.salt .*only decimal digits and no 0x/);
-    expect(caught(() => lifecycleSalt(salt)).message).toMatch(/only decimal digits and no 0x/);
+    // the lifecycle order signed 74565.
+    ['only decimal digits', '12345'],
+    // 2.116.0: computeEscrowNonce and the lifecycle order read it as hex, the
+    // client's nonce failed in ethers, and its release went out as given.
+    ['hex letters', 'ab'.repeat(32)],
+  ])('a salt string with no 0x (%s) is refused by every path, and nothing is signed or sent', async (_label, salt) => {
+    expect(caught(() => preauthNonce(salt)).message).toMatch(/^paymentInfo\.salt .*must start with 0x/);
+    expect(caught(() => lifecycleSalt(salt)).message).toMatch(/must start with 0x/);
 
     const { client, signed, calldata, bodies } = harness();
     for (const call of [
@@ -301,9 +308,9 @@ describe('one escrow, one nonce: every path reads the salt the same way', () => 
     ]) {
       const result = await call();
       expect(result.success).toBe(false);
-      expect(result.error).toMatch(/^paymentInfo\.salt .*only decimal digits and no 0x/);
+      expect(result.error).toMatch(/^paymentInfo\.salt .*must start with 0x/);
     }
-    await expect(client.queryEscrowState(paymentInfo(salt))).rejects.toThrow(/only decimal digits and no 0x/);
+    await expect(client.queryEscrowState(paymentInfo(salt))).rejects.toThrow(/must start with 0x/);
     expect(signed).toEqual([]);
     expect(calldata).toEqual([]);
     expect(bodies).toEqual([]);
@@ -414,7 +421,8 @@ describe('AdvancedEscrowClient sends the salt as 0x + 64 hex on every facilitato
     const { client } = harness();
     expect(client.buildPaymentInfo(PAYER, '5000000', 'standard', '0x5eedc0de').salt).toBe(hex64('5eedc0de'));
     expect(client.buildPaymentInfo(PAYER, '5000000', 'standard', `0X${'AB'.repeat(32)}`).salt).toBe(AB32);
-    expect(() => client.buildPaymentInfo(PAYER, '5000000', 'standard', '12345')).toThrow(/only decimal digits and no 0x/);
+    expect(() => client.buildPaymentInfo(PAYER, '5000000', 'standard', '12345')).toThrow(/must start with 0x/);
+    expect(() => client.buildPaymentInfo(PAYER, '5000000', 'standard', 'ab'.repeat(32))).toThrow(/must start with 0x/);
   });
 
   it('buildPaymentInfo generates a canonical salt, a leading zero byte included', () => {
@@ -500,22 +508,27 @@ describe('fixed vectors: a canonical salt signs and hashes exactly as before', (
   });
 
   it("the real 32-byte salt keeps the Python SDK's digest, in every form of that salt", () => {
-    for (const form of [AB32, `0X${'AB'.repeat(32)}`, 'ab'.repeat(32), BigInt(AB32), new Uint8Array(32).fill(0xab)]) {
+    for (const form of [AB32, `0X${'AB'.repeat(32)}`, BigInt(AB32), new Uint8Array(32).fill(0xab)]) {
       expect(lifecycleDigest(form)).toBe(PY_REAL_SALT_DIGEST);
     }
   });
 
-  it('the pre-auth golden vector (escrow-preauth.vectors.json) keeps its nonce, with or without 0x and in capitals', () => {
+  it('the pre-auth golden vector (escrow-preauth.vectors.json) keeps its nonce once its salt has its 0x back', () => {
     const fixture = preauthVectors.static_vector;
     const net = preauthVectors.network_config;
     const expected = `0x${fixture.expected_nonce}`;
-    const bare = fixture.payment_info.salt;
-    for (const salt of [`0x${bare}`, bare, `0X${bare.toUpperCase()}`, BigInt(`0x${bare}`)]) {
-      const nonce = computeEscrowNonce(net.chain_id, net.escrow, `0x${net.payment_info_typehash.replace(/^0x/, '')}`, {
+    const typehash = `0x${net.payment_info_typehash.replace(/^0x/, '')}`;
+    const nonceOf = (salt: unknown) =>
+      computeEscrowNonce(net.chain_id, net.escrow, typehash, {
         ...(fixture.payment_info as EscrowPaymentInfo),
         salt: salt as string,
       });
-      expect(nonce).toBe(expected);
+    // The file stores 32-byte hex without 0x (EM's secret scanner); every
+    // mirrored suite re-prefixes it on load, and so must a caller.
+    const bare = fixture.payment_info.salt;
+    for (const salt of [`0x${bare}`, `0X${bare.toUpperCase()}`, BigInt(`0x${bare}`)]) {
+      expect(nonceOf(salt)).toBe(expected);
     }
+    expect(caught(() => nonceOf(bare)).message).toMatch(/must start with 0x/);
   });
 });
