@@ -67,7 +67,8 @@ import { ethers } from 'ethers';
 import { getChainByName } from './chains';
 import { ESCROW_CONTRACTS, ESCROW_MAX_FEE_BPS, ESCROW_OPERATORS } from './escrow-contracts';
 import { X402Error } from './types';
-import { inexactNumberMessage, toUint } from './utils/uint';
+import { canonicalEscrowSalt } from './utils/salt';
+import { toUint } from './utils/uint';
 import {
   needsAccountWrap,
   replaySafeTypedData,
@@ -249,7 +250,11 @@ export interface EscrowPaymentInfo {
   minFeeBps: number;
   maxFeeBps: number;
   feeReceiver: string;
-  /** 32-byte hex. */
+  /**
+   * 32-byte hex. `buildEscrowPreAuth` writes it canonical (`0x` + 64
+   * lowercase digits); `computeEscrowNonce` reads it with
+   * `canonicalEscrowSalt`.
+   */
   salt: string;
 }
 
@@ -591,33 +596,17 @@ function hex32(value: string): string {
 }
 
 /**
- * The salt as the uint256 the hash takes, from the bytes32 hex string the
- * escrow wire carries (x402-rs: `FixedBytes<32>`). Anything else is refused: a
- * number past 2**53 - 1 was rounded on its way in, and a bigint or a safe
- * number has no hex form both SDKs agree on (the Python twin reads
- * `str(salt)` as hex, so 12345 would hash as 0x12345).
+ * 32 random bytes as the canonical salt (WebCrypto when available, ethers
+ * otherwise), through the same {@link canonicalEscrowSalt} every reader uses.
  */
-function escrowSaltToBigInt(salt: unknown): bigint {
-  if (typeof salt === 'string') return BigInt(hex32(salt));
-  if (typeof salt === 'number' && Number.isInteger(salt) && !Number.isSafeInteger(salt)) {
-    throw new X402Error(inexactNumberMessage('paymentInfo.salt', salt), 'INVALID_CONFIG');
-  }
-  throw new X402Error(
-    `paymentInfo.salt must be the bytes32 hex string the escrow wire carries, got the ${typeof salt} ` +
-      `${typeof salt === 'bigint' ? `${salt}n` : String(salt)}`,
-    'INVALID_CONFIG'
-  );
-}
-
-/** 32 random bytes as 0x-hex (WebCrypto when available, ethers otherwise). */
 function randomSalt(): string {
   const webCrypto = (globalThis as { crypto?: Crypto }).crypto;
   if (webCrypto?.getRandomValues) {
     const bytes = new Uint8Array(32);
     webCrypto.getRandomValues(bytes);
-    return ethers.hexlify(bytes);
+    return canonicalEscrowSalt(bytes);
   }
-  return ethers.hexlify(ethers.randomBytes(32));
+  return canonicalEscrowSalt(ethers.randomBytes(32));
 }
 
 /**
@@ -637,7 +626,9 @@ function randomSalt(): string {
  * @throws {X402Error} `INVALID_CONFIG` when `maxAmount` is a number above
  *   2**53 - 1 (it was rounded by `JSON.parse`, and hashing it would commit to
  *   a different paymentInfo than the one that is sent), or when `salt` is not
- *   a string.
+ *   one {@link canonicalEscrowSalt} reads: the salt is hashed as the integer
+ *   of its canonical form, the same one `AdvancedEscrowClient` and the
+ *   lifecycle order use.
  */
 export function computeEscrowNonce(
   chainId: number,
@@ -662,7 +653,7 @@ export function computeEscrowNonce(
     pi.minFeeBps, // uint16
     pi.maxFeeBps, // uint16
     ethers.getAddress(pi.feeReceiver),
-    escrowSaltToBigInt(pi.salt), // uint256
+    BigInt(canonicalEscrowSalt(pi.salt)), // uint256
   ];
 
   const piHash = ethers.keccak256(

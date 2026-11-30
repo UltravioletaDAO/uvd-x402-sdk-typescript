@@ -60,6 +60,7 @@
 
 import { ethers } from 'ethers';
 import { X402Error } from './types';
+import { canonicalEscrowSalt } from './utils/salt';
 import { assertTypedDataIntegersExact, parseTypedDataJson, toUint } from './utils/uint';
 
 // ============================================================================
@@ -162,8 +163,10 @@ export interface LifecyclePaymentInfo {
   maxFeeBps: number | string;
   feeReceiver: string;
   /**
-   * 32-byte hex on the wire; uint256 in the signature. A number is accepted
-   * only up to 2**53 - 1: a real salt as a JSON number was already rounded.
+   * 32-byte hex on the wire; uint256 in the signature. Read by
+   * `canonicalEscrowSalt`: a number is accepted only up to 2**53 - 1 (a real
+   * salt as a JSON number was already rounded), and a string of only decimal
+   * digits with no 0x is refused (decimal or hex is not guessed).
    */
   salt: string | number | bigint;
 }
@@ -260,35 +263,16 @@ export interface BuildLifecycleAuthParams extends LifecycleTypedDataParams {
  *
  * A salt is 32 random bytes, so as a JSON NUMBER it has already been rounded
  * by `JSON.parse` (`0xab…ab` arrives as 7.76e+76). `BigInt()` of that double
- * used to be signed without a word; it is refused here ({@link toUint}).
+ * used to be signed without a word; it is refused here.
+ *
+ * Read with {@link canonicalEscrowSalt}, the one criterion of every salt
+ * reader in this SDK: the order signs the integer of the same canonical salt
+ * that `AdvancedEscrowClient` sends and `computeEscrowNonce` hashes. A string
+ * of only decimal digits with no 0x is refused there; it used to be signed as
+ * hex here while the client hashed it as decimal.
  */
 function saltToBigInt(salt: unknown): bigint {
-  if (typeof salt === 'bigint' || typeof salt === 'number') {
-    return toUint(salt, 'paymentInfo.salt');
-  }
-  if (typeof salt === 'string') {
-    const trimmed = salt.trim();
-    // A bare hex string with no 0x is still hex here: that is how the wire
-    // carries it in some payloads, and reading it as decimal would sign a
-    // different struct than the one that is sent. The Python twin reads it
-    // the same way (`int(salt, 16)`).
-    const hex = trimmed.startsWith('0x') || trimmed.startsWith('0X') ? trimmed : `0x${trimmed}`;
-    // More than 64 hex digits is not a bytes32. It is what a uint256 written
-    // in DECIMAL looks like (up to 78 digits for a 32-byte salt), read as hex.
-    if (hex.length - 2 > 64) {
-      throw new X402Error(
-        `paymentInfo.salt has ${hex.length - 2} hex digits and a bytes32 has 64: a salt string ` +
-          'is read as hex, as the wire carries it. Pass a decimal salt as a bigint',
-        'INVALID_CONFIG'
-      );
-    }
-    try {
-      return BigInt(hex);
-    } catch {
-      throw new X402Error(`paymentInfo.salt invalid: ${salt}`, 'INVALID_CONFIG');
-    }
-  }
-  throw new X402Error(`paymentInfo.salt invalid: ${String(salt)}`, 'INVALID_CONFIG');
+  return BigInt(canonicalEscrowSalt(salt));
 }
 
 /** 32-byte hex, lowercase, 0x-prefixed — or a throw naming the real length. */

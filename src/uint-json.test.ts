@@ -400,12 +400,12 @@ describe('the lifecycle order with a real 32-byte salt', () => {
     expect(() => buildLifecycleTypedData({ ...ORDER, paymentInfo })).toThrow(/paymentInfo\.salt/);
   });
 
-  it('as a DECIMAL string: refused, because a salt string is read as hex (as the wire carries it)', () => {
+  it('as a DECIMAL string: refused, because a salt string of only digits with no 0x is not guessed', () => {
     const error = caught(() =>
       buildLifecycleTypedData({ ...ORDER, paymentInfo: { ...PI, salt: REAL_SALT_DIGITS } })
     );
     expect(error.code).toBe('INVALID_CONFIG');
-    expect(error.message).toContain(`has ${REAL_SALT_DIGITS.length} hex digits and a bytes32 has 64`);
+    expect(error.message).toContain('only decimal digits and no 0x');
   });
 
   it('64 hex digits without 0x is still the bytes32 it always was', () => {
@@ -618,14 +618,14 @@ describe('escrow pre-auth', () => {
   const nonceOf = (pi: unknown) =>
     computeEscrowNonce(CONFIG.chain_id, CONFIG.escrow, CONFIG.payment_info_typehash, pi as EscrowPaymentInfo);
 
-  it.each<[string, unknown]>([
-    ['a bigint', REAL_SALT],
-    ['a safe number', 12345],
-  ])('computeEscrowNonce refuses a salt given as %s: the wire carries bytes32 hex', (_label, salt) => {
-    // The Python twin reads str(salt) as hex: 12345 would hash as 0x12345 there.
-    const error = caught(() => nonceOf({ ...PRE_PI, salt }));
-    expect(error).toBeInstanceOf(X402Error);
-    expect(error.message.startsWith('paymentInfo.salt must be the bytes32 hex string the escrow wire carries')).toBe(true);
+  it.each<[string, unknown, string]>([
+    ['a bigint', REAL_SALT, REAL_SALT_HEX],
+    ['a safe number', 12345, `0x${'0'.repeat(60)}3039`],
+  ])('computeEscrowNonce reads a salt given as %s as that integer: the nonce of its canonical hex', (_label, salt, hex) => {
+    // canonicalEscrowSalt, the one criterion: 12345 is 0x3039, never 0x12345
+    // (which is what the Python twin read before its own row of the uint/salt
+    // inventory).
+    expect(nonceOf({ ...PRE_PI, salt })).toBe(nonceOf({ ...PRE_PI, salt: hex }));
   });
 
   it('computeEscrowNonce refuses the salt as a JSON number instead of throwing a TypeError', () => {
