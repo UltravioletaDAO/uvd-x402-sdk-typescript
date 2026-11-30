@@ -32,7 +32,12 @@ import { canonicalEscrowSalt as publicCanonicalEscrowSalt } from './index';
 import { buildLifecycleTypedData, type LifecyclePaymentInfo, type LifecycleSigner } from './lifecycle-auth';
 import lifecycleVector from './lifecycle-auth.vectors.json';
 import preauthVectors from './escrow-preauth.vectors.json';
-import { computeEscrowNonce, type EscrowPaymentInfo } from './escrow-preauth';
+import {
+  buildEscrowPreAuth,
+  computeEscrowNonce,
+  type EscrowNetworkConfig,
+  type EscrowPaymentInfo,
+} from './escrow-preauth';
 import {
   AdvancedEscrowClient,
   ESCROW_CONTRACTS,
@@ -366,6 +371,27 @@ describe('AdvancedEscrowClient sends the salt as 0x + 64 hex on every facilitato
     expect(JSON.parse(bodies[1].text).action).toBe('refundInEscrow');
   });
 
+  it('authorize timing out: the state query and the paymentInfo handed back carry the canonical salt', async () => {
+    const { client, bodies } = harness();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init: { body: string }) => {
+        bodies.push({ url: String(url), text: init.body });
+        if (String(url).endsWith('/settle')) throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+        return { ok: true, status: 200, json: async () => ({ capturableAmount: '5000000' }), text: async () => '' };
+      })
+    );
+    const result = await client.authorize(paymentInfo('0x5eedc0de'));
+    expect(result.success).toBe(true);
+    expect(result.paymentInfo?.salt).toBe(hex64('5eedc0de'));
+    expect(result.salt).toBe(hex64('5eedc0de'));
+    expect(bodies.map((b) => b.url)).toEqual([
+      'http://facilitator.invalid/settle',
+      'http://facilitator.invalid/escrow/state',
+    ]);
+    expect(JSON.parse(bodies[1].text).paymentInfo.salt).toBe(hex64('5eedc0de'));
+  });
+
   it('a signed lifecycle order commits to the integer of the salt that is sent', async () => {
     const { client, bodies } = harness();
     const handed: string[] = [];
@@ -401,6 +427,43 @@ describe('AdvancedEscrowClient sends the salt as 0x + 64 hex on every facilitato
     });
     const { client } = harness();
     expect(client.buildPaymentInfo(PAYER, '5000000').salt).toBe(`0x00${'ab'.repeat(31)}`);
+  });
+
+  it('buildEscrowPreAuth mints a canonical salt, a leading zero byte included, and signs its nonce', async () => {
+    vi.stubGlobal('crypto', {
+      getRandomValues: (bytes: Uint8Array) => {
+        bytes.fill(0xab);
+        bytes[0] = 0;
+        return bytes;
+      },
+    });
+    const net = preauthVectors.network_config;
+    const networkConfig: EscrowNetworkConfig = {
+      ...net,
+      payment_info_typehash: `0x${net.payment_info_typehash.replace(/^0x/, '')}`,
+      tiers: preauthVectors.escrow_tier_windows,
+    };
+    const signed: string[] = [];
+    const header = await buildEscrowPreAuth(
+      {
+        signTypedData: async (typedData: string) => {
+          signed.push(typedData);
+          return { signature: SIGNATURE };
+        },
+      },
+      {
+        networkConfig,
+        payerWallet: PAYER,
+        workerWallet: '0x1111111111111111111111111111111111111111',
+        bountyAtomic: '100000',
+        tier: 'micro',
+      }
+    );
+    const pi = JSON.parse(header).payload.paymentInfo as EscrowPaymentInfo;
+    expect(pi.salt).toBe(`0x00${'ab'.repeat(31)}`);
+    expect(JSON.parse(signed[0]).message.nonce).toBe(
+      computeEscrowNonce(networkConfig.chain_id, networkConfig.escrow, networkConfig.payment_info_typehash, pi)
+    );
   });
 });
 
