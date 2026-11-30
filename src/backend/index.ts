@@ -77,6 +77,7 @@ import type {
 } from '../types';
 import { decodeX402Header, chainToCAIP2, encodeBase64Json, parseNetworkIdentifier } from '../utils';
 import { toAtomicUnits } from '../utils/amount';
+import { canonicalEscrowSalt } from '../utils/salt';
 import { assertTypedDataIntegersExact, toUint } from '../utils/uint';
 import {
   REVIEW_WINDOW_SEC,
@@ -7475,6 +7476,12 @@ export interface AdvancedPaymentInfo {
   minFeeBps: number;
   maxFeeBps: number;
   feeReceiver: string;
+  /**
+   * bytes32 on the wire, uint256 in the struct. Every method of
+   * {@link AdvancedEscrowClient} reads it through `canonicalEscrowSalt` and
+   * sends it as `0x` + 64 lowercase hex digits, whatever form it was given in;
+   * a string with no 0x is refused, not guessed.
+   */
   salt: string;
 }
 
@@ -7960,7 +7967,10 @@ export class AdvancedEscrowClient {
    * @param receiver - Worker's wallet address
    * @param amount - Amount in token atomic units (e.g., '5000000' for $5 USDC)
    * @param tier - Task tier determines timing parameters
-   * @param salt - Random salt (auto-generated if not provided)
+   * @param salt - Random salt (auto-generated if not provided). Returned in
+   *   its canonical form, `0x` + 64 lowercase hex digits: `0x5eedc0de` comes
+   *   back left-padded, and a string with no 0x throws
+   *   (`canonicalEscrowSalt`).
    */
   buildPaymentInfo(
     receiver: string,
@@ -8004,9 +8014,12 @@ export class AdvancedEscrowClient {
     const reviewBase = Math.max(now, opts?.deadline ?? now);
     const authorizationExpiry = Math.max(now + t.auth, reviewBase + reviewWindow);
     const refundExpiry = Math.max(now + t.refund, authorizationExpiry + REFUND_WINDOW_SEC);
-    // Use crypto-safe randomness (Node.js crypto or Web Crypto API)
-    let generatedSalt = salt;
-    if (!generatedSalt) {
+    // Use crypto-safe randomness (Node.js crypto or Web Crypto API). A given
+    // salt and a generated one leave in the same canonical form.
+    let generatedSalt: string;
+    if (salt) {
+      generatedSalt = canonicalEscrowSalt(salt);
+    } else {
       const bytes = new Uint8Array(32);
       if (typeof globalThis.crypto !== 'undefined' && globalThis.crypto.getRandomValues) {
         globalThis.crypto.getRandomValues(bytes);
@@ -8016,7 +8029,7 @@ export class AdvancedEscrowClient {
         const buf = nodeCrypto.randomBytes(32);
         bytes.set(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
       }
-      generatedSalt = '0x' + Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('');
+      generatedSalt = canonicalEscrowSalt(bytes);
     }
 
     // Fee bounds come from ONE place — the same constants `buildEscrowPreAuth`
@@ -8080,7 +8093,10 @@ export class AdvancedEscrowClient {
           paymentInfo.minFeeBps,
           paymentInfo.maxFeeBps,
           paymentInfo.feeReceiver,
-          paymentInfo.salt,
+          // Not the raw value: ethers reads "12345" as DECIMAL, while
+          // computeEscrowNonce and the lifecycle order read the salt through
+          // canonicalEscrowSalt. One escrow, one nonce.
+          canonicalEscrowSalt(paymentInfo.salt),
         ],
       ],
     );
@@ -8159,7 +8175,7 @@ export class AdvancedEscrowClient {
       pi.minFeeBps,
       pi.maxFeeBps,
       pi.feeReceiver,
-      pi.salt,
+      canonicalEscrowSalt(pi.salt),
     ];
   }
 
@@ -8173,6 +8189,10 @@ export class AdvancedEscrowClient {
     if (!this.payerAddress) await this.init();
 
     try {
+      // What goes out, and what the caller gets back to release or refund
+      // with: the same paymentInfo, its salt in the canonical form x402-rs
+      // reads (FixedBytes<32>). A number or a short hex used to leave as given.
+      const wirePaymentInfo = { ...paymentInfo, salt: canonicalEscrowSalt(paymentInfo.salt) };
       const nonce = await this.computeNonce(paymentInfo);
 
       const auth = {
@@ -8191,7 +8211,7 @@ export class AdvancedEscrowClient {
         payload: {
           authorization: auth,
           signature,
-          paymentInfo: paymentInfo,
+          paymentInfo: wirePaymentInfo,
         },
         paymentRequirements: {
           scheme: 'escrow',
@@ -8224,8 +8244,8 @@ export class AdvancedEscrowClient {
           return {
             success: true,
             transactionHash: result.transaction,
-            paymentInfo,
-            salt: paymentInfo.salt,
+            paymentInfo: wirePaymentInfo,
+            salt: wirePaymentInfo.salt,
           };
         }
         return { success: false, error: result.errorReason };
@@ -8235,12 +8255,12 @@ export class AdvancedEscrowClient {
         // On timeout, check on-chain state as fallback
         if (fetchErr.name === 'AbortError') {
           try {
-            const state = await this.queryEscrowState(paymentInfo);
+            const state = await this.queryEscrowState(wirePaymentInfo);
             if (state.capturableAmount && BigInt(state.capturableAmount) > 0n) {
               return {
                 success: true,
-                paymentInfo,
-                salt: paymentInfo.salt,
+                paymentInfo: wirePaymentInfo,
+                salt: wirePaymentInfo.salt,
               };
             }
           } catch { /* fallback query failed, report original timeout */ }
@@ -8424,7 +8444,9 @@ export class AdvancedEscrowClient {
         minFeeBps: paymentInfo.minFeeBps,
         maxFeeBps: paymentInfo.maxFeeBps,
         feeReceiver: paymentInfo.feeReceiver,
-        salt: paymentInfo.salt,
+        // x402-rs reads FixedBytes<32>: a number or a short hex is rejected
+        // there, and this release would never go out.
+        salt: canonicalEscrowSalt(paymentInfo.salt),
       };
       const releaseAmount = amount || paymentInfo.maxAmount;
 
@@ -8584,7 +8606,7 @@ export class AdvancedEscrowClient {
         minFeeBps: paymentInfo.minFeeBps,
         maxFeeBps: paymentInfo.maxFeeBps,
         feeReceiver: paymentInfo.feeReceiver,
-        salt: paymentInfo.salt,
+        salt: canonicalEscrowSalt(paymentInfo.salt),
       };
       const refundAmount = amount || paymentInfo.maxAmount;
 
@@ -8704,7 +8726,7 @@ export class AdvancedEscrowClient {
         minFeeBps: paymentInfo.minFeeBps,
         maxFeeBps: paymentInfo.maxFeeBps,
         feeReceiver: paymentInfo.feeReceiver,
-        salt: paymentInfo.salt,
+        salt: canonicalEscrowSalt(paymentInfo.salt),
       },
       payer: this.payerAddress,
       network: `eip155:${this.chainId}`,

@@ -390,6 +390,9 @@ export {
   ESCROW_MAX_AUTHORIZATION_SEC,
   ESCROW_PAYMENT_INFO_TYPEHASH,
 } from './escrow-preauth';
+// The escrow salt's one form (0x + 64 lowercase hex), read the same way by
+// computeEscrowNonce, the lifecycle order and AdvancedEscrowClient.
+export { canonicalEscrowSalt } from './utils/salt';
 export { ESCROW_OPERATORS, ESCROW_MAX_FEE_BPS } from './escrow-contracts';
 export type {
   EscrowNetworkConfig,

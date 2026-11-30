@@ -189,14 +189,25 @@ describe('computeEscrowNonce', () => {
     expect(nonce).toBe(EXPECTED_NONCE);
   });
 
-  it('accepts the typehash and salt without 0x prefix (as stored in the fixture)', () => {
+  it('accepts the typehash without 0x prefix (as stored in the fixture)', () => {
     const nonce = computeEscrowNonce(
       NETWORK_CONFIG.chain_id,
       NETWORK_CONFIG.escrow,
       NETWORK_CONFIG.payment_info_typehash.replace(/^0x/, ''),
-      { ...FIXTURE_PI, salt: FIXTURE_PI.salt.replace(/^0x/, '') }
+      FIXTURE_PI
     );
     expect(nonce).toBe(EXPECTED_NONCE);
+  });
+
+  it('refuses the salt without 0x prefix: hex or decimal is never guessed (canonicalEscrowSalt)', () => {
+    expect(() =>
+      computeEscrowNonce(
+        NETWORK_CONFIG.chain_id,
+        NETWORK_CONFIG.escrow,
+        NETWORK_CONFIG.payment_info_typehash,
+        { ...FIXTURE_PI, salt: FIXTURE_PI.salt.replace(/^0x/, '') }
+      )
+    ).toThrow(/paymentInfo\.salt .*must start with 0x/);
   });
 });
 

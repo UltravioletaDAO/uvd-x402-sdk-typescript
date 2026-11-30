@@ -28,6 +28,15 @@ import type { AdvancedPaymentInfo } from './index';
  * that was already live. `UVD_RECORD_ESCROW_SNAPSHOT=1` only writes a
  * MISSING fixture and refuses to overwrite one.
  *
+ * One hand edit, in 2.117.0: the 12 `salt` strings of the `authorize`
+ * sections (the `/settle` body and the result's echo, both modes, both
+ * chains) went from `0x5eedc0de` to its canonical 64-digit form, because the
+ * client now sends the salt through `canonicalEscrowSalt` (x402-rs reads
+ * `FixedBytes<32>` and rejects the short one with `invalid string length`).
+ * The input PaymentInfo still carries `0x5eedc0de`, and every calldata,
+ * destination and signed nonce is the one recorded at 2.98.0: the integer
+ * did not move.
+ *
  * Nothing leaves the process: sends are captured and aborted, `fetch` is
  * stubbed, and the adapter mode's provider reads are stubbed.
  *

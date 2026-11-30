@@ -2,6 +2,32 @@
 
 ## [Unreleased]
 
+## [2.117.0] - 2026-11-30
+
+### Added
+
+- `canonicalEscrowSalt(salt, field?)`, exported from `uvd-x402-sdk`: the escrow `PaymentInfo.salt` in its one form, `0x` + 64 lowercase hex digits, the `bytes32` x402-rs reads (`FixedBytes<32>`). It reads a bigint from 0 to 2**256 - 1, a safe integer `>= 0`, 1 to 32 bytes (big-endian) and a hex string that starts with `0x` (or `0X`), of 1 to 64 digits in any case; a short or odd one is left-padded (`0x5eedc0de` becomes `0x` + 56 zeros + `5eedc0de`), the integer the contract and ethers read. It refuses with `INVALID_CONFIG`, naming the field: any string with no `0x`, with hex letters or not (`"12345"` is one integer in decimal and another in hex, and whether a random salt happens to be written with only decimal digits is chance, so it never guesses; same rule as the Python SDK), more than 32 bytes (over 64 hex digits, leading zeros included; more than 32 bytes; a bigint of 2**256 or more), a number past 2**53 - 1 (`JSON.parse` already rounded it), a string with whitespace around it (never trimmed: the strictest rule, which can be relaxed later without breaking anyone), and an empty (`""`, `"0x"`, no bytes), negative, fractional or non-hex value or any other type. These edges were decided by c0der for both SDKs, so the Python SDK's twin (row 1 of the same inventory) reads a salt exactly the same way; the one difference is the integer type, a JavaScript number being exact only up to 2**53 - 1 (a bigint up to 2**256 - 1) where a Python `int` takes up to 2**256 - 1.
+
+### Changed
+
+- **[money]** Every reader of the escrow salt in this SDK goes through `canonicalEscrowSalt`: `computeEscrowNonce`, the lifecycle order (`buildLifecycleTypedData`, `buildLifecycleAuth`), and `AdvancedEscrowClient` (the ERC-3009 nonce of `authorize` and `charge`, the PaymentInfo tuple of `release`, `refundInEscrow`, `charge` and `refundPostEscrow`, and the `paymentInfo.salt` of the `/settle` bodies of `authorize`, `releaseViaFacilitator` and `refundViaFacilitator` and of the `/escrow/state` body). Measured on 2.116.0 with the same inputs: `"12345"` gave two nonces for one escrow, the one of `0x12345` in `computeEscrowNonce` and the one of `0x3039` in `AdvancedEscrowClient` (ethers reads it as decimal), while the lifecycle order signed 74565; and `AdvancedEscrowClient` sent a salt given as a number as a JSON number, and a short or odd hex as given, which x402-rs rejects (`invalid type: integer`, `invalid string length`, `odd number of digits`), so the release, the refund or the state query of that escrow never went out. Row 8 of 8 of c0der's uint/salt inventory (2026-11-30); the Python SDK's twin is row 1.
+
+### Changed for inputs no producer of this SDK emits
+
+- A `0x` salt of more than 64 hex digits is refused even when the extra ones are leading zeros (`0x00` + 64 digits). Before, `computeEscrowNonce` and `AdvancedEscrowClient` read it as the same integer as its 64-digit form; the lifecycle order already refused it.
+- A salt error repeats only the first 8 characters of the refused string and its length (`"c0ffeec0…" (64 characters)`), and the first 8 digits of a huge bigint: 64 hex digits with no `0x` is also what a private key looks like, and the error reaches `result.error` and logs. Same as the Python SDK's twin.
+- A salt string with whitespace around it is refused (`" 0xabc"`, `"0xabc "`, a trailing newline). Before, the lifecycle order trimmed it; `AdvancedEscrowClient` read it through ethers, which skips it, and sent it untrimmed on the facilitator bodies; `computeEscrowNonce` read trailing whitespace and threw a bare `SyntaxError` (not an `X402Error`) on leading whitespace.
+- A salt string with no `0x` is refused, with hex letters or not, by `computeEscrowNonce`, the lifecycle order, every method of `AdvancedEscrowClient` and `buildPaymentInfo(…, salt)`. Before, `computeEscrowNonce` and the lifecycle order read it as hex; `AdvancedEscrowClient` read `"12345"` as decimal and `"0b101"` as binary (ethers), failed in ethers on one with hex letters (`"abab…"`), and sent it as given on `releaseViaFacilitator`, `refundViaFacilitator` and `/escrow/state`, where x402-rs reads a 64-digit one as hex. Every salt this SDK mints (`buildPaymentInfo`, `buildEscrowPreAuth`) was and is `0x` + 64 lowercase hex, and the escrow vectors stored without `0x` (`escrow-preauth.vectors.json`, for Execution Market's secret scanner) are re-prefixed on load by every suite that mirrors them, Execution Market's dashboard and em-mobile included.
+- `AdvancedEscrowClient.buildPaymentInfo(…, salt)` returns the salt it is given in canonical form, and `authorize()` hands back `paymentInfo` and `salt` canonical. A caller that passed `0x5eedc0de` gets the 64-digit form: the same integer, so the same nonce and the same calldata; only the string changes. Before, both echoed the form they were given. The caller's object is not modified.
+- `computeEscrowNonce` accepts the salt as a bigint, a safe integer or bytes, read as that integer (12345 hashes as `0x3039`). Before, it refused them, because the Python SDK read `str(salt)` as hex (12345 as `0x12345`); its row 1 moves it to this same criterion. This is at runtime: the TypeScript type of `EscrowPaymentInfo.salt` and `AdvancedPaymentInfo.salt` stays `string`, the wire form (a bigint or bytes there needs a cast).
+- A salt given as a number past 2**53 - 1 is still refused naming `Number.MAX_SAFE_INTEGER`; its message now says to send the salt as a 0x-hex string (or a bigint), no longer "decimal or 0x-hex strings".
+
+### Unchanged
+
+- Every digest and nonce of a salt that already was canonical. Pinned in `src/escrow-salt.test.ts`: the lifecycle vector's digest (`lifecycle-auth.vectors.json`), the Python SDK's digest for the real 32-byte salt `0xab…ab`, and the pre-auth golden vector's nonce (`escrow-preauth.vectors.json`), each in every accepted form of its salt. In `src/fixtures/escrow-operator-snapshot.json` (recorded at 2.98.0) every calldata, destination and signed nonce is the recorded one; only the 12 `salt` strings of the `authorize` sections moved from `0x5eedc0de` to its 64-digit form.
+- The lifecycle order still signs the salt as a decimal `uint256` in its message: that is the signed struct, not the wire, and `wallet.signTypedData` / OWS read it there by its declared type.
+- The batch-settlement `ChannelConfig.salt` and deposit salt (`uvd-x402-sdk/batch-settlement`) and the NEAR Arras salt are other structs and keep their readers.
+
 ## [2.116.0] - 2026-11-13
 
 ### Added
