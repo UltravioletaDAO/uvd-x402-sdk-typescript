@@ -72,10 +72,15 @@ function padded(digits: string): string {
  * - more than 32 bytes: over 64 hex digits (leading zeros included), more
  *   than 32 bytes, or a bigint of 2**256 or more. Truncating it would sign
  *   another salt;
+ * - a string with whitespace around it (it is not trimmed) or inside it;
  * - empty (`""`, `"0x"`, no bytes), negative, fractional, not hex, or any
  *   other type.
  *
- * Whitespace around a string is ignored; inside it, it is not hex.
+ * The same edges as the Python SDK's twin, decided by c0der for both SDKs
+ * (2026-11-30): `0X` is `0x`; whitespace, an empty value, more than 64 hex
+ * digits (leading zeros included) and a string with no `0x` are errors;
+ * bytes are 1 to 32, big-endian; a number is exact only up to 2**53 - 1 here
+ * (a bigint up to 2**256 - 1), an `int` up to 2**256 - 1 in Python.
  *
  * @param field - Named in the error. Default `'paymentInfo.salt'`.
  */
@@ -112,13 +117,18 @@ export function canonicalEscrowSalt(salt: unknown, field = 'paymentInfo.salt'): 
   }
 
   if (typeof salt === 'string') {
-    const text = salt.trim();
-    if (text === '') throw refuse(field, `is empty: ${shown(salt)}`);
+    if (salt === '') throw refuse(field, `is empty: ${shown(salt)}`);
+    // Not trimmed: whitespace around the salt is refused, like a string with
+    // no 0x. The strictest rule, shared with the Python SDK; relaxing it later
+    // stays compatible, tightening it would not.
+    if (salt.trim() !== salt) {
+      throw refuse(field, `has whitespace around it: ${shown(salt)}. Send the salt with nothing around it`);
+    }
     // With no 0x the SDK does not guess, letters or not: whether a given
     // random salt is written with only decimal digits is chance, so a rule
     // that looked at them would refuse some salts and read others. The
     // Python SDK applies the same rule.
-    if (!text.startsWith('0x') && !text.startsWith('0X')) {
+    if (!salt.startsWith('0x') && !salt.startsWith('0X')) {
       throw refuse(
         field,
         `is ${shown(salt)}: a salt string must start with 0x. Without it the SDK does not ` +
@@ -126,7 +136,7 @@ export function canonicalEscrowSalt(salt: unknown, field = 'paymentInfo.salt'): 
           'has hex letters. Write it as 0x-hex (the bytes32 the escrow wire carries) or pass a bigint'
       );
     }
-    const digits = text.slice(2);
+    const digits = salt.slice(2);
     if (digits === '') throw refuse(field, `is empty: ${shown(salt)}`);
     if (!HEX_DIGITS.test(digits)) throw refuse(field, `is not hex: ${shown(salt)}`);
     if (digits.length > SALT_HEX_DIGITS) {
