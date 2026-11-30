@@ -94,6 +94,7 @@ describe('canonicalEscrowSalt: each input form', () => {
     ['[D6 number] a small int (12345)', 12345, hex64('3039')],
     ['[D6 number] zero', 0, hex64('0')],
     ['[D6 number] Number.MAX_SAFE_INTEGER, the largest exact one', Number.MAX_SAFE_INTEGER, hex64('1fffffffffffff')],
+    ['[D6 bigint] zero (0n)', 0n, hex64('0')],
     ['[D6 bigint] a small int (12345n)', 12345n, hex64('3039')],
     ['[D6 bigint] a 78-digit int (2**256 - 1)', MAX, `0x${'f'.repeat(64)}`],
   ])('%s', (_label, salt, expected) => {
@@ -142,12 +143,38 @@ describe('canonicalEscrowSalt: each input form', () => {
     ['undefined', undefined, /must be a bytes32/],
     ['an array of numbers', [0x30, 0x39], /must be a bytes32/],
     ['a boolean', true, /must be a bytes32/],
+    ['an object with no prototype (no toString to call)', Object.create(null), /must be a bytes32/],
+    ['an object whose toString throws', { toString: () => { throw new Error('boom'); } }, /must be a bytes32/],
+    ['a symbol', Symbol('salt'), /must be a bytes32/],
   ])('refuses %s', (_label, salt, why) => {
     const error = caught(() => canonicalEscrowSalt(salt));
     expect(error).toBeInstanceOf(X402Error);
     expect(error.code).toBe('INVALID_CONFIG');
     expect(error.message.startsWith('paymentInfo.salt ')).toBe(true);
     expect(error.message).toMatch(why);
+  });
+
+  // 64 hex digits with no 0x is also what a private key looks like, and the
+  // error reaches result.error and logs: only its start and its length are
+  // repeated, as in the Python SDK's twin.
+  const KEY_SHAPED = 'c0ffee'.repeat(10) + 'beef';
+  it.each<[string, string]>([
+    ['with no 0x', KEY_SHAPED],
+    ['with whitespace around it', ` 0x${KEY_SHAPED}`],
+    ['that is not hex', `0x${KEY_SHAPED}zz`],
+    ['of 20 million characters that is not hex', `0x${'a'.repeat(20_000_000)}z`],
+  ])('never repeats a long refused string %s: its first 8 characters and its length', (_label, salt) => {
+    const error = caught(() => canonicalEscrowSalt(salt));
+    expect(error).toBeInstanceOf(X402Error);
+    expect(error.message).not.toContain(KEY_SHAPED);
+    expect(error.message).toContain(`${JSON.stringify(`${salt.slice(0, 8)}…`)} (${salt.length} characters)`);
+    expect(error.message.length).toBeLessThan(400);
+  });
+
+  it('never repeats a huge bigint whole', () => {
+    const error = caught(() => canonicalEscrowSalt(1n << 4096n));
+    expect(error.message).toContain('more than 32 bytes: 10443888…n (1234 digits) is 2**256 or more');
+    expect(caught(() => canonicalEscrowSalt(-12345n)).message).toContain('got -12345n');
   });
 
   it('names the field it is given', () => {
@@ -491,6 +518,27 @@ describe('AdvancedEscrowClient sends the salt as 0x + 64 hex on every facilitato
       computeEscrowNonce(networkConfig.chain_id, networkConfig.escrow, networkConfig.payment_info_typehash, pi)
     );
   });
+
+  it('buildEscrowPreAuth with no WebCrypto (the ethers fallback) still mints a canonical salt', async () => {
+    vi.stubGlobal('crypto', undefined);
+    const net = preauthVectors.network_config;
+    const header = await buildEscrowPreAuth(
+      { signTypedData: async () => ({ signature: SIGNATURE }) },
+      {
+        networkConfig: {
+          ...net,
+          payment_info_typehash: `0x${net.payment_info_typehash.replace(/^0x/, '')}`,
+          tiers: preauthVectors.escrow_tier_windows,
+        },
+        payerWallet: PAYER,
+        workerWallet: '0x1111111111111111111111111111111111111111',
+        bountyAtomic: '100000',
+        tier: 'micro',
+      }
+    );
+    expect((globalThis as { crypto?: unknown }).crypto).toBeUndefined();
+    expect(JSON.parse(header).payload.paymentInfo.salt).toMatch(/^0x[0-9a-f]{64}$/);
+  });
 });
 
 // ============================================================================
@@ -546,7 +594,7 @@ describe('fixed vectors: a canonical salt signs and hashes exactly as before', (
     // The file stores 32-byte hex without 0x (EM's secret scanner); every
     // mirrored suite re-prefixes it on load, and so must a caller.
     const bare = fixture.payment_info.salt;
-    for (const salt of [`0x${bare}`, `0X${bare.toUpperCase()}`, BigInt(`0x${bare}`)]) {
+    for (const salt of [`0x${bare}`, `0X${bare.toUpperCase()}`, BigInt(`0x${bare}`), ethers.getBytes(`0x${bare}`)]) {
       expect(nonceOf(salt)).toBe(expected);
     }
     expect(caught(() => nonceOf(bare)).message).toMatch(/must start with 0x/);

@@ -34,11 +34,29 @@ const UINT256_LIMIT = 1n << 256n;
 
 const HEX_DIGITS = /^[0-9a-fA-F]+$/;
 
+/**
+ * How many characters of a refused value an error repeats. A 64-digit hex
+ * string with no 0x is also what a private key looks like, and the error ends
+ * up in `result.error` and in logs: only the start and the length are shown,
+ * as the Python SDK's twin does.
+ */
+const SHOWN_CHARS = 8;
+
+/** `text` (in `wrap`), or its first characters and its length when it is long. */
+function clipped(text: string, wrap: (t: string) => string, unit: string): string {
+  if (text.length <= SHOWN_CHARS) return wrap(text);
+  return `${wrap(`${text.slice(0, SHOWN_CHARS)}…`)} (${text.length} ${unit})`;
+}
+
+/** The refused value for an error: never whole when long, never through its own toString. */
 function shown(value: unknown): string {
-  if (typeof value === 'string') return JSON.stringify(value);
-  if (typeof value === 'bigint') return `${value}n`;
+  if (typeof value === 'string') return clipped(value, (t) => JSON.stringify(t), 'characters');
+  if (typeof value === 'bigint') return clipped(value.toString(), (t) => `${t}n`, 'digits');
   if (value instanceof Uint8Array) return `${value.length} bytes`;
-  return String(value);
+  if (typeof value === 'number' || typeof value === 'boolean' || value == null) return String(value);
+  // Objects, symbols and functions: their tag, not a toString of theirs that
+  // may throw or not exist (Object.create(null)).
+  return Object.prototype.toString.call(value);
 }
 
 function refuse(field: string, why: string): X402Error {
