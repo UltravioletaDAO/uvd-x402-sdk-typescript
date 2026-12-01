@@ -32,6 +32,7 @@ Protocol
             {"op":"usdc_domains"}
             {"op":"escrow_pre_auth","cases":[{id,network,networkConfig,receiver,
                                               amountAtomic,privateKey}]}
+            {"op":"canonical_salt","cases":[{id,input:{type,value?,hex?}}]}
 """
 
 from __future__ import annotations
@@ -447,6 +448,55 @@ def escrow_pre_auth(cases):
     return {"runtime": "python", "results": results}
 
 
+def _salt_input(spec):
+    """The Python value a salt case describes.
+
+    The mirror of the TypeScript agent's ``saltInput``. JSON alone cannot carry
+    bytes, so the driver describes each input and each agent builds it. An input
+    this agent cannot build (a JavaScript ``number``, which the driver marks as
+    TypeScript only) is a driver bug, not a refusal: it ends the run.
+    """
+    kind = spec.get("type")
+    if kind == "str":
+        return spec["value"]
+    if kind == "int":
+        return int(spec["value"])
+    if kind == "bytes":
+        return bytes.fromhex(spec["hex"])
+    if kind == "bool":
+        return spec["value"]
+    if kind == "null":
+        return None
+    die(f"salt input type {kind!r} has no Python form")
+
+
+def read_salts(cases):
+    """Read each salt through the SDK's ``canonical_salt``.
+
+    The mirror of the TypeScript agent's ``readSalts``: the canonical hex, or the
+    refusal with its exception type, so the driver can tell the SDK's own
+    ``ValueError`` from a crash.
+    """
+    try:
+        import uvd_x402_sdk
+        from uvd_x402_sdk import canonical_salt
+    except ImportError as exc:
+        die(
+            f"this Python SDK has no canonical_salt ({exc}): it ships from "
+            "uvd-x402-sdk 0.115.0. This agent does NOT skip."
+        )
+    results = []
+    for case in cases:
+        value = _salt_input(case["input"])
+        try:
+            results.append({"id": case["id"], "salt": canonical_salt(value)})
+        except Exception as exc:  # noqa: BLE001 - a refusal is a comparable result
+            results.append(
+                {"id": case["id"], "error": f"{exc}", "errorType": type(exc).__name__}
+            )
+    return {"runtime": "python", "version": uvd_x402_sdk.__version__, "results": results}
+
+
 def main() -> None:
     try:
         request = json.loads(sys.stdin.read())
@@ -469,6 +519,8 @@ def main() -> None:
             response = usdc_domains()
         elif op == "escrow_pre_auth":
             response = escrow_pre_auth(request["cases"])
+        elif op == "canonical_salt":
+            response = read_salts(request["cases"])
         else:
             die(f"unknown op: {op!r}")
             return
