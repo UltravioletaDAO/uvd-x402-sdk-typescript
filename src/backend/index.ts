@@ -71,6 +71,7 @@ import { buildHederaRequirements, type HederaNetwork } from '../providers/hedera
  */
 
 import type {
+  TokenType,
   X402Header,
   X402PayloadData,
   X402Version,
@@ -94,7 +95,7 @@ import type {
   LifecycleSigner,
 } from '../lifecycle-auth';
 import { X402Error } from '../types';
-import { getChainByName, isUsdPegged, usdConversionError } from '../chains';
+import { getChainByName, getTokenConfig, isUsdPegged, usdConversionError } from '../chains';
 import { arcUsdc, ESCROW_CONTRACTS, robinhoodUsdg } from '../escrow-contracts';
 import {
   AUTHORIZATION_ALREADY_SETTLED,
@@ -307,6 +308,8 @@ export interface PaymentRequirementsOptions {
   resource: string;
   /** Chain name (e.g., "base") */
   chainName?: string;
+  /** Token type from the chain registry (default: "usdc") */
+  tokenType?: TokenType;
   /** Description of the resource */
   description?: string;
   /** MIME type of the resource */
@@ -523,6 +526,7 @@ export function buildPaymentRequirements(
     recipient,
     resource,
     chainName = 'base',
+    tokenType = 'usdc',
     description = 'Payment for resource access',
     mimeType = 'application/json',
     timeoutSeconds = 300,
@@ -534,10 +538,15 @@ export function buildPaymentRequirements(
     throw new Error(`Unsupported chain: ${chainName}`);
   }
 
+  const token = getTokenConfig(chain.name, tokenType);
+  if (!token) {
+    throw new Error(`Token ${tokenType} is not supported on ${chainName}`);
+  }
+
   if (chain.networkType === 'hedera') {
     if (options.x402Version !== 2) throw new Error('Native Hedera supports only x402 v2');
     const native = buildHederaRequirements({ network: chain.name as HederaNetwork,
-      payTo: recipient, amountAtomic: parseUnits(amount, 6).toString(),
+      payTo: recipient, amountAtomic: parseUnits(amount, token.decimals).toString(),
       maxTimeoutSeconds: Math.min(options.timeoutSeconds ?? 180, 180) });
     return { scheme: 'exact', network: native.network, asset: native.asset,
       maxAmountRequired: native.amount, payTo: recipient, resource, description, mimeType,
@@ -551,11 +560,12 @@ export function buildPaymentRequirements(
   // asset it silently prices the call in that asset instead: XRPL registers
   // native XRP under the `usdc` key, so `"10.00"` used to bill 10 XRP. Refusing
   // is the only honest answer -- the SDK has no rate and inventing one would
-  // charge a number nobody agreed to.
-  if (!isUsdPegged(chain.usdc)) {
-    throw new Error(usdConversionError(chain.name, chain.usdc));
+  // charge a number nobody agreed to. EURC is accepted only when explicitly
+  // named via `tokenType: 'eurc'`, matching `generatePaymentOptions`.
+  if (!isUsdPegged(token) && tokenType !== 'eurc') {
+    throw new Error(usdConversionError(chain.name, token));
   }
-  const atomicAmount = toAtomicUnits(amount, chain.usdc.decimals).toString();
+  const atomicAmount = toAtomicUnits(amount, token.decimals).toString();
 
   // Use CAIP-2 for v2, chain name for v1
   const network = x402Version === 2 ? chainToCAIP2(chainName) : chainName;
@@ -569,7 +579,7 @@ export function buildPaymentRequirements(
     mimeType,
     payTo: recipient,
     maxTimeoutSeconds: timeoutSeconds,
-    asset: chain.usdc.address,
+    asset: token.address,
   };
 }
 
