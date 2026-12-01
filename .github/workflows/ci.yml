@@ -85,7 +85,14 @@ jobs:
       - name: Lint
         run: npm run lint
 
+      # tsup builds the .d.ts files in a worker thread, and that worker died
+      # with ERR_WORKER_OUT_OF_MEMORY on Node's default heap ceiling in runs
+      # 41555645384, 41938729581 and 46464222711. The worker inherits
+      # --max-old-space-size from NODE_OPTIONS. 6144 MB is a ceiling, not a
+      # reservation, and fits the 16 GB of a public repo's ubuntu-latest.
       - name: Build
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
         run: npm run build
 
       - name: Package smoke test
@@ -125,8 +132,11 @@ jobs:
         working-directory: .sibling/uvd-x402-sdk-python
 
       # The agent imports dist/, not src/: a divergence that only appears after
-      # bundling is still a divergence.
+      # bundling is still a divergence. NODE_OPTIONS: same heap ceiling, for
+      # the same reason, as the Build step of validate.
       - name: Build
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
         run: npm run build
 
       # The one artefact, byte for byte, in both packages.
