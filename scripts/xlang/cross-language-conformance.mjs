@@ -1409,6 +1409,222 @@ for (const [index, c] of NUMBER_VERSION_CASES.entries()) {
 }
 
 
+// -- phase 10: THE ESCROW SALT ------------------------------------------------
+//
+// How does each SDK READ a salt it is handed?
+//
+// `PaymentInfo.salt` is a uint256 in the escrow struct and a bytes32 on the
+// facilitator's wire, and every reader of it -- the ERC-3009 nonce, the
+// lifecycle order, the operator calldata, the /settle and /escrow/state bodies
+// -- has to read the SAME integer, or one escrow gets two nonces. Until TS
+// 2.117.0 and PY 0.115.0 neither SDK even agreed with itself: `"12345"` was hex
+// to one reader and decimal to another. Each now reads the salt through ONE
+// canonicalizer (`canonicalEscrowSalt`, `canonical_salt`) with the edges c0der
+// decided for both on 2026-11-30 -- written twice, in two languages, in two
+// PRs, which is the pattern that produced the divergence phase 6 was written
+// for. Phase 8 reaches one of these edges -- a salt past 2**53 as a JSON
+// number, which TypeScript refuses -- and none of the others.
+//
+// So the rules are a TABLE here, written by the referee and taken from neither
+// SDK: each input with the canonical hex it must read as, or REFUSED. Both
+// canonicalizers run every shared row, and a row that either SDK reads
+// differently from the table, or from the other SDK, fails the run. An input
+// with no twin in the other language is marked `only`: a JavaScript number,
+// exact only up to 2**53 - 1, runs in TypeScript alone, and a Python float in
+// Python alone (a bigint and a Python int both go to 2**256 - 1, and share
+// their rows).
+//
+// A refusal must be the SDK's OWN -- X402Error INVALID_CONFIG in TypeScript, a
+// ValueError in Python -- and name `paymentInfo.salt`: a TypeError escaping the
+// canonicalizer is a crash, not a rule. And a refused string or integer longer
+// than 8 characters must not come back with more than its first 8 in the
+// message: 64 hex digits with no 0x is also what a private key looks like, and
+// both SDKs show only its start.
+console.log('');
+console.log('PHASE 10 - the escrow salt: the same canonical hex and the same refusals in both SDKs');
+
+const REFUSED = 'refused';
+/** The canonical form: 0x + the given lowercase hex digits, left-padded to 64. */
+const canon = (digits) => `0x${digits.padStart(64, '0')}`;
+const str = (value) => ({ type: 'str', value });
+/** A bigint in TypeScript, an int in Python. */
+const int = (value) => ({ type: 'int', value: String(value) });
+const bytes = (hex) => {
+  if (!/^(?:[0-9a-f]{2})*$/.test(hex)) fatal(`salt table: ${JSON.stringify(hex)} is not whole bytes of lowercase hex`);
+  return { type: 'bytes', hex };
+};
+/** A JavaScript number: no Python input is this type (a float is not an int there). */
+const num = (value) => ({ type: 'number', value: String(value) });
+
+const SALT_CASES = [
+  // 0x + 64 lowercase hex digits comes out, whatever the case or length that went in.
+  { rule: 'form', input: str(`0x${'ab'.repeat(32)}`), expect: `0x${'ab'.repeat(32)}` },
+  { rule: 'form', input: str(`0x${'AB'.repeat(32)}`), expect: `0x${'ab'.repeat(32)}` },
+  { rule: 'form', input: str('0xC0ffEE'), expect: canon('c0ffee') },
+  // Only decimal digits after the 0x, and still hex: a reader that took them as
+  // decimal would give 0x3039. The hex-or-decimal split is what made one escrow
+  // two nonces.
+  { rule: 'form', input: str('0x12345'), expect: canon('12345') },
+  { rule: 'form', input: str('0x1'), expect: canon('1') },
+  { rule: 'form', input: str('0xabc'), expect: canon('abc') }, // odd: the integer 0xabc
+  { rule: 'form', input: str('0x0'), expect: canon('0') },
+  { rule: 'form', input: str(`0x${'0'.repeat(64)}`), expect: canon('0') },
+  // A string with no 0x is refused, with hex letters or without.
+  { rule: 'no 0x', input: str('12345'), expect: REFUSED },
+  { rule: 'no 0x', input: str('abcdef'), expect: REFUSED },
+  { rule: 'no 0x', input: str('ab'.repeat(32)), expect: REFUSED }, // the shape of a private key
+  { rule: 'no 0x', input: str('0'), expect: REFUSED },
+  // 0X is 0x, and comes out lowercase.
+  { rule: '0X', input: str('0XABC'), expect: canon('abc') },
+  { rule: '0X', input: str(`0X${'Ab'.repeat(32)}`), expect: `0x${'ab'.repeat(32)}` },
+  // Whitespace around the salt is refused, never trimmed; inside it, it is not hex.
+  { rule: 'whitespace', input: str(' 0xabc'), expect: REFUSED },
+  { rule: 'whitespace', input: str('0xabc '), expect: REFUSED },
+  { rule: 'whitespace', input: str('\t0xabc'), expect: REFUSED },
+  // A regex `$` matches before a final newline in Python: a `match` that used it would take this.
+  { rule: 'whitespace', input: str('0xabc\n'), expect: REFUSED },
+  { rule: 'whitespace', input: str(`${String.fromCharCode(0xa0)}0xabc`), expect: REFUSED }, // a no-break space
+  { rule: 'whitespace', input: str('0x abc'), expect: REFUSED },
+  { rule: 'whitespace', input: str('0xab c'), expect: REFUSED },
+  // Empty is refused, in every type that can be empty.
+  { rule: 'empty', input: str(''), expect: REFUSED },
+  { rule: 'empty', input: str('0x'), expect: REFUSED },
+  { rule: 'empty', input: str('0X'), expect: REFUSED },
+  { rule: 'empty', input: bytes(''), expect: REFUSED },
+  // More than 64 hex digits is refused, even when the extra ones are leading zeros.
+  { rule: 'over 64 digits', input: str(`0x${'0'.repeat(65)}`), expect: REFUSED },
+  { rule: 'over 64 digits', input: str(`0x0${'f'.repeat(64)}`), expect: REFUSED },
+  { rule: 'over 64 digits', input: str(`0x1${'0'.repeat(64)}`), expect: REFUSED },
+  // 1 to 32 bytes, big-endian, left-padded to 32.
+  { rule: 'bytes', input: bytes('01'), expect: canon('01') },
+  { rule: 'bytes', input: bytes('00'), expect: canon('0') },
+  // Big-endian, and a byte under 0x10 keeps both digits: 0x010f, not 0x0f01 or 0x01f.
+  { rule: 'bytes', input: bytes('010f'), expect: canon('010f') },
+  { rule: 'bytes', input: bytes('ab'.repeat(32)), expect: `0x${'ab'.repeat(32)}` },
+  { rule: 'bytes', input: bytes('00'.repeat(32)), expect: canon('0') },
+  { rule: 'bytes', input: bytes('00'.repeat(33)), expect: REFUSED },
+  // An integer from 0 to 2**256 - 1; negative or larger is refused.
+  { rule: 'integer', input: int(0), expect: canon('0') },
+  { rule: 'integer', input: int(12345), expect: canon('3039') },
+  { rule: 'integer', input: int(2n ** 53n), expect: canon('20000000000000') },
+  { rule: 'integer', input: int(2n ** 256n - 1n), expect: `0x${'f'.repeat(64)}` },
+  { rule: 'integer', input: int(2n ** 256n), expect: REFUSED },
+  { rule: 'integer', input: int(-1), expect: REFUSED },
+  { rule: 'integer', input: str('-0x1'), expect: REFUSED },
+  // A JavaScript number is exact up to 2**53 - 1, and refused past it: JSON.parse
+  // has already rounded it. Python has no such type, so these rows are TypeScript's.
+  { rule: 'number', only: 'typescript', input: num(0), expect: canon('0') },
+  { rule: 'number', only: 'typescript', input: num(12345), expect: canon('3039') },
+  { rule: 'number', only: 'typescript', input: num(2 ** 53 - 1), expect: canon('1fffffffffffff') },
+  { rule: 'number', only: 'typescript', input: num(2 ** 53), expect: REFUSED },
+  { rule: 'number', only: 'typescript', input: num(-1), expect: REFUSED },
+  { rule: 'number', only: 'typescript', input: num(1.5), expect: REFUSED },
+  // A Python float is refused even when whole. The same JSON text `1.0` is the
+  // number 1 to JavaScript, read as 0x...01 above: a wire asymmetry that a
+  // producer writing the salt as a JSON number would see, kept visible here.
+  { rule: 'float', only: 'python', input: { type: 'float', value: '1.0' }, expect: REFUSED },
+  // Not hex, and not a salt.
+  { rule: 'not hex', input: str('0xg1'), expect: REFUSED },
+  // Each one is read by Python's int() somewhere: int('0x_1', 16) is 1, int of
+  // the digits after the first 0x of '0x0x1' is 1, and int() reads Unicode
+  // digits (Arabic-Indic 1 2 is 18, fullwidth 0 1 is 1).
+  { rule: 'not hex', input: str('0x_1'), expect: REFUSED },
+  { rule: 'not hex', input: str('0x0x1'), expect: REFUSED },
+  { rule: 'not hex', input: str(`0x${String.fromCharCode(0x661, 0x662)}`), expect: REFUSED },
+  { rule: 'not hex', input: str(`0x${String.fromCharCode(0xff10, 0xff11)}`), expect: REFUSED },
+  { rule: 'type', input: { type: 'bool', value: true }, expect: REFUSED },
+  { rule: 'type', input: { type: 'null' }, expect: REFUSED },
+].map((c, index) => ({ ...c, id: `${index}:${c.rule}` }));
+
+const SALT_RUNTIMES = ['typescript', 'python'];
+const saltRunsIn = (c, name) => c.only === undefined || c.only === name;
+const SALT_SHARED = SALT_CASES.filter((c) => c.only === undefined);
+check(
+  SALT_CASES.every((c) => c.only === undefined || SALT_RUNTIMES.includes(c.only)),
+  'every single-language salt row names its language',
+  JSON.stringify(SALT_CASES.filter((c) => c.only !== undefined && !SALT_RUNTIMES.includes(c.only)))
+);
+
+const saltRequest = (name) => ({
+  op: 'canonical_salt',
+  cases: SALT_CASES.filter((c) => saltRunsIn(c, name)).map(({ id, input }) => ({ id, input })),
+});
+const tsSalts = await ask(NODE, saltRequest('typescript'));
+const pySalts = await ask(PY, saltRequest('python'));
+console.log(`  python uvd-x402-sdk ${pySalts.version} (canonical_salt) / typescript dist (canonicalEscrowSalt)`);
+const saltAnswers = {
+  typescript: Object.fromEntries(tsSalts.results.map((r) => [r.id, r])),
+  python: Object.fromEntries(pySalts.results.map((r) => [r.id, r])),
+};
+
+/** The refusal each SDK throws for a salt it will not read: anything else is a crash. */
+const OWN_SALT_REFUSAL = { typescript: 'INVALID_CONFIG', python: 'ValueError' };
+/** Both SDKs show at most this many characters of a refused value. */
+const SALT_SHOWN_CHARS = 8;
+
+/** Printable and ASCII: tabs, newlines and non-ASCII characters escaped. */
+const ascii = (text) =>
+  text.replace(/[^\x20-\x7e]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`);
+/** `text`, or its first 24 characters and the length of what it shows. */
+const clip = (text, length, unit) => (text.length > 24 ? `${text.slice(0, 24)}... (${length} ${unit})` : text);
+function saltLabel(c) {
+  const { input } = c;
+  const shown =
+    input.type === 'str'
+      ? `str ${clip(ascii(JSON.stringify(input.value)), input.value.length, 'chars')}`
+      : input.type === 'bytes'
+        ? `${input.hex.length / 2} bytes${input.hex ? ` ${clip(input.hex, input.hex.length, 'hex digits')}` : ''}`
+        : ['int', 'number', 'float', 'bool'].includes(input.type)
+          ? `${input.type} ${clip(String(input.value), String(input.value).length, 'digits')}`
+          : input.type;
+  return `${c.id} ${shown}${c.only ? ` [${c.only} only]` : ''}`;
+}
+/** A canonical salt by its significant digits: the zeros that pad it to 64 are named, not printed. */
+function shortHex(hex) {
+  const significant = hex.slice(2).replace(/^0+(?=.)/, '');
+  return significant.length === 64
+    ? clip(hex, 64, 'hex digits')
+    : `0x${clip(significant, significant.length, 'hex digits')} left-padded to 64 digits`;
+}
+const saltOutcome = (r) => (r === undefined ? 'no answer' : r.error !== undefined ? REFUSED : r.salt);
+const saltDetail = (r) =>
+  r === undefined ? 'no answer' : r.error !== undefined ? `${r.errorType}: ${r.error}` : `read it as ${r.salt}`;
+
+for (const c of SALT_CASES) {
+  const label = saltLabel(c);
+  for (const name of SALT_RUNTIMES) {
+    if (!saltRunsIn(c, name)) continue;
+    const r = saltAnswers[name][c.id];
+    if (c.expect !== REFUSED) {
+      check(
+        r?.error === undefined && r?.salt === c.expect,
+        `${name} reads ${label} as ${shortHex(c.expect)}`,
+        `${saltDetail(r)}; the table says ${c.expect}`
+      );
+      continue;
+    }
+    check(
+      r?.error !== undefined && r.errorType === OWN_SALT_REFUSAL[name] && r.error.includes('paymentInfo.salt'),
+      `${name} refuses ${label} with its own ${OWN_SALT_REFUSAL[name]}, naming paymentInfo.salt`,
+      saltDetail(r)
+    );
+    const refusedText = c.input.type === 'str' || c.input.type === 'int' ? String(c.input.value) : '';
+    if (refusedText.length > SALT_SHOWN_CHARS && r?.error !== undefined) {
+      check(
+        !r.error.includes(refusedText.slice(0, SALT_SHOWN_CHARS + 1)),
+        `${name}'s refusal of ${label} shows at most its first ${SALT_SHOWN_CHARS} characters`,
+        r.error
+      );
+    }
+  }
+  if (c.only === undefined) {
+    const a = saltOutcome(saltAnswers.typescript[c.id]);
+    const b = saltOutcome(saltAnswers.python[c.id]);
+    check(a === b, `both SDKs read ${label} the same way`, `ts=${a} py=${b}`);
+  }
+}
+
+
 // ── report ─────────────────────────────────────────────────────────────────
 console.log('\n────────────────────────────────────────────────────────────');
 if (failures.length) {
@@ -1417,7 +1633,7 @@ if (failures.length) {
   process.exit(1);
 }
 console.log(
-  `CROSS-LANGUAGE CONFORMANCE PASSED — ${checked} checks across 9 phases.\n` +
+  `CROSS-LANGUAGE CONFORMANCE PASSED — ${checked} checks across 10 phases.\n` +
     `  ${SIGN_CASES.length} signatures produced live by TypeScript and verified live by Python,\n` +
     `  ${SIGN_CASES.length} produced live by Python and verified live by TypeScript,\n` +
     `  ${f3_3.verify_cases.length} matrix verdicts compared verifier to verifier,\n` +
@@ -1431,6 +1647,8 @@ console.log(
   ${DOMAIN_CASES.length} escrow pre-auths over the ${DOMAIN_CHAINS.length} rows of VERIFIED_USDC_DOMAINS: the table's domain
   signed by both, the same domain with its name or version changed refused by both.
   ${NUMBER_VERSION_CASES.length} pre-auths with the version as a JSON number: TypeScript refused them, Python signed "2".
+  ${SALT_SHARED.length} escrow salts read by both canonicalizers against the referee's table, hex for hex and
+  refusal for refusal; ${SALT_CASES.filter((c) => c.only === 'typescript').length} JavaScript numbers read by TypeScript alone, ${SALT_CASES.filter((c) => c.only === 'python').length} Python float by Python alone.
 ` +
     '  Nothing here was a stored-string comparison; both runtimes were invoked.'
 );
