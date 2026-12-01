@@ -454,13 +454,16 @@ def _salt_input(spec):
     The mirror of the TypeScript agent's ``saltInput``. JSON alone cannot carry
     bytes, so the driver describes each input and each agent builds it. An input
     this agent cannot build (a JavaScript ``number``, which the driver marks as
-    TypeScript only) is a driver bug, not a refusal: it ends the run.
+    TypeScript only) is a driver bug, not a refusal: it ends the run. A
+    ``float`` is Python only.
     """
     kind = spec.get("type")
     if kind == "str":
         return spec["value"]
     if kind == "int":
         return int(spec["value"])
+    if kind == "float":
+        return float(spec["value"])
     if kind == "bytes":
         return bytes.fromhex(spec["hex"])
     if kind == "bool":
@@ -475,7 +478,7 @@ def read_salts(cases):
 
     The mirror of the TypeScript agent's ``readSalts``: the canonical hex, or the
     refusal with its exception type, so the driver can tell the SDK's own
-    ``ValueError`` from a crash.
+    ``ValueError`` (a subclass counts) from a crash.
     """
     try:
         import uvd_x402_sdk
@@ -491,9 +494,8 @@ def read_salts(cases):
         try:
             results.append({"id": case["id"], "salt": canonical_salt(value)})
         except Exception as exc:  # noqa: BLE001 - a refusal is a comparable result
-            results.append(
-                {"id": case["id"], "error": f"{exc}", "errorType": type(exc).__name__}
-            )
+            kind = "ValueError" if isinstance(exc, ValueError) else type(exc).__name__
+            results.append({"id": case["id"], "error": f"{exc}", "errorType": kind})
     return {"runtime": "python", "version": uvd_x402_sdk.__version__, "results": results}
 
 
