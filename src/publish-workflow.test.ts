@@ -359,8 +359,32 @@ function publishWorkflowViolations(source: string, scripts: Record<string, strin
   for (const [name, job] of Object.entries(jobs)) {
     if (name !== publisher && mentions(job)) violations.push(`${SKIP_SQLITE} in job ${name}`);
   }
+
+  // The heap ceiling of the build, as in ci.yml: tsup's .d.ts worker dies with
+  // ERR_WORKER_OUT_OF_MEMORY on Node's default ceiling. `check` builds in its `npm run build` step
+  // and `publish` inside npm publish (prepublishOnly), so those two steps set NODE_OPTIONS to
+  // exactly HEAP_CEILING, and nothing else sets it: NODE_OPTIONS also takes --require, which in
+  // the job with id-token would run a file before npm publish.
+  const buildStep = steps(jobs.check).find((step) => at(step, 'run') === 'npm run build');
+  for (const [what, step] of [
+    ['the npm run build step of job check', buildStep],
+    ['the npm publish step', publishStep],
+  ] as const) {
+    if (at(step, 'env', 'NODE_OPTIONS') !== HEAP_CEILING) {
+      violations.push(`${what} does not set NODE_OPTIONS to exactly ${HEAP_CEILING}`);
+    }
+  }
+  for (const [name, job] of Object.entries(jobs)) {
+    const elsewhere = [
+      at(job, 'env'),
+      ...steps(job).map((step) => (step === buildStep || step === publishStep ? at(step, 'run') : step)),
+    ];
+    if (JSON.stringify(elsewhere).includes('NODE_OPTIONS')) violations.push(`NODE_OPTIONS elsewhere in job ${name}`);
+  }
   return violations;
 }
+
+const HEAP_CEILING = '--max-old-space-size=6144';
 
 const SKIP_SQLITE = 'UVD_SKIP_SQLITE_WITHOUT_BINARY';
 const REBUILD = 'npm rebuild better-sqlite3';
@@ -892,6 +916,54 @@ describe('publish.yml: trusted publishing, run by hand from main, approved by th
           "          GITHUB_TOKEN: ${{ github.token }}\n          UVD_SKIP_SQLITE_WITHOUT_BINARY: '1'\n"
         ),
       'UVD_SKIP_SQLITE_WITHOUT_BINARY in job tag',
+    ],
+    // The heap ceiling of the build: each edit drops it, or turns NODE_OPTIONS into something else.
+    [
+      'the build of the check job without the heap ceiling',
+      (s) =>
+        s.replace(
+          '        env:\n          NODE_OPTIONS: --max-old-space-size=6144\n        run: npm run build\n',
+          '        run: npm run build\n'
+        ),
+      'the npm run build step of job check does not set NODE_OPTIONS to exactly --max-old-space-size=6144',
+    ],
+    [
+      'npm publish, which builds in prepublishOnly, without the heap ceiling',
+      (s) =>
+        s.replace(
+          "          UVD_SKIP_SQLITE_WITHOUT_BINARY: '1'\n          NODE_OPTIONS: --max-old-space-size=6144\n",
+          "          UVD_SKIP_SQLITE_WITHOUT_BINARY: '1'\n"
+        ),
+      'the npm publish step does not set NODE_OPTIONS to exactly --max-old-space-size=6144',
+    ],
+    [
+      'a --require beside the heap ceiling of npm publish',
+      (s) =>
+        s.replace(
+          "'1'\n          NODE_OPTIONS: --max-old-space-size=6144\n",
+          "'1'\n          NODE_OPTIONS: --max-old-space-size=6144 --require ./x.js\n"
+        ),
+      'the npm publish step does not set NODE_OPTIONS to exactly --max-old-space-size=6144',
+    ],
+    [
+      'the heap ceiling written into the run of the build',
+      (s) =>
+        s.replace(
+          '        env:\n          NODE_OPTIONS: --max-old-space-size=6144\n        run: npm run build\n',
+          '        run: NODE_OPTIONS=--max-old-space-size=6144 npm run build\n'
+        ),
+      'the npm run build step of job check does not set NODE_OPTIONS',
+    ],
+    [
+      'NODE_OPTIONS on the install step of the publishing job',
+      (s) => s.replace(PUBLISH_CI, '$1run: npm ci --ignore-scripts\n        env:\n          NODE_OPTIONS: --require ./x.js\n'),
+      'NODE_OPTIONS elsewhere in job publish',
+    ],
+    [
+      'NODE_OPTIONS for the whole check job',
+      (s) =>
+        s.replace('    timeout-minutes: 20\n', '    timeout-minutes: 20\n    env:\n      NODE_OPTIONS: --require ./x.js\n'),
+      'NODE_OPTIONS elsewhere in job check',
     ],
   ];
 
