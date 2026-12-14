@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
@@ -364,22 +364,31 @@ function publishWorkflowViolations(source: string, scripts: Record<string, strin
   // ERR_WORKER_OUT_OF_MEMORY on Node's default ceiling. `check` builds in its `npm run build` step
   // and `publish` inside npm publish (prepublishOnly), so those two steps set NODE_OPTIONS to
   // exactly HEAP_CEILING, and nothing else sets it: NODE_OPTIONS also takes --require, which in
-  // the job with id-token would run a file before npm publish.
+  // the job with id-token would run a file before npm publish. npm copies its `node-options`
+  // config over NODE_OPTIONS in the scripts it runs, and reads it from any npm_config_node_options
+  // whatever its case. So those two steps get exactly these env keys, the two jobs no env of their
+  // own, and nothing else in the workflow names node options.
   const buildStep = steps(jobs.check).find((step) => at(step, 'run') === 'npm run build');
-  for (const [what, step] of [
-    ['the npm run build step of job check', buildStep],
-    ['the npm publish step', publishStep],
+  for (const [what, step, keys] of [
+    ['the npm run build step of job check', buildStep, 'NODE_OPTIONS'],
+    ['the npm publish step', publishStep, `NODE_OPTIONS,${SKIP_SQLITE}`],
   ] as const) {
-    if (at(step, 'env', 'NODE_OPTIONS') !== HEAP_CEILING) {
+    const env = at(step, 'env');
+    if (!isMap(env) || env.NODE_OPTIONS !== HEAP_CEILING) {
       violations.push(`${what} does not set NODE_OPTIONS to exactly ${HEAP_CEILING}`);
+    } else if (Object.keys(env).sort().join() !== keys) {
+      violations.push(`${what} has env other than ${keys}`);
     }
+  }
+  for (const name of ['check', publisher]) {
+    if (at(jobs[name], 'env') !== undefined) violations.push(`env in job ${name}`);
   }
   for (const [name, job] of Object.entries(jobs)) {
     const elsewhere = [
       at(job, 'env'),
       ...steps(job).map((step) => (step === buildStep || step === publishStep ? at(step, 'run') : step)),
     ];
-    if (JSON.stringify(elsewhere).includes('NODE_OPTIONS')) violations.push(`NODE_OPTIONS elsewhere in job ${name}`);
+    if (/node[_-]options/i.test(JSON.stringify(elsewhere))) violations.push(`node options elsewhere in job ${name}`);
   }
   return violations;
 }
@@ -957,13 +966,52 @@ describe('publish.yml: trusted publishing, run by hand from main, approved by th
     [
       'NODE_OPTIONS on the install step of the publishing job',
       (s) => s.replace(PUBLISH_CI, '$1run: npm ci --ignore-scripts\n        env:\n          NODE_OPTIONS: --require ./x.js\n'),
-      'NODE_OPTIONS elsewhere in job publish',
+      'node options elsewhere in job publish',
     ],
     [
       'NODE_OPTIONS for the whole check job',
       (s) =>
         s.replace('    timeout-minutes: 20\n', '    timeout-minutes: 20\n    env:\n      NODE_OPTIONS: --require ./x.js\n'),
-      'NODE_OPTIONS elsewhere in job check',
+      'env in job check',
+    ],
+    // npm's node-options config replaces NODE_OPTIONS in the scripts npm publish runs.
+    [
+      "npm's node-options beside the heap ceiling of npm publish",
+      (s) =>
+        s.replace(
+          '          NODE_OPTIONS: --max-old-space-size=6144\n        run: npm publish',
+          '          NODE_OPTIONS: --max-old-space-size=6144\n          npm_config_node_options: --require ./x.js\n' +
+            '        run: npm publish'
+        ),
+      'the npm publish step has env other than NODE_OPTIONS,UVD_SKIP_SQLITE_WITHOUT_BINARY',
+    ],
+    [
+      "npm's node-options, in capitals, beside the heap ceiling of the build",
+      (s) =>
+        s.replace(
+          '          NODE_OPTIONS: --max-old-space-size=6144\n        run: npm run build\n',
+          '          NODE_OPTIONS: --max-old-space-size=6144\n          NPM_CONFIG_NODE_OPTIONS: --require ./x.js\n' +
+            '        run: npm run build\n'
+        ),
+      'the npm run build step of job check has env other than NODE_OPTIONS',
+    ],
+    [
+      "npm's node-options for the whole publishing job",
+      (s) =>
+        s.replace(
+          '    environment: npm\n',
+          '    environment: npm\n    env:\n      npm_config_node_options: --require ./x.js\n'
+        ),
+      'env in job publish',
+    ],
+    [
+      "npm's node-options on the install step of the publishing job",
+      (s) =>
+        s.replace(
+          PUBLISH_CI,
+          '$1run: npm ci --ignore-scripts\n        env:\n          npm_config_node_options: --require ./x.js\n'
+        ),
+      'node options elsewhere in job publish',
     ],
   ];
 
@@ -1052,5 +1100,12 @@ describe('publish.yml: trusted publishing, run by hand from main, approved by th
     for (const file of ['.github/workflows/ci.yml', 'package.json', ...configs]) {
       expect(readFileSync(resolve(root, file), 'utf8'), file).not.toContain(SKIP_SQLITE);
     }
+  });
+
+  // npm also reads node-options from a .npmrc beside package.json, and puts it in NODE_OPTIONS of
+  // every script it runs in both jobs, over the heap ceiling (or with a --require).
+  it("no .npmrc sets npm's node-options", () => {
+    const npmrc = resolve(__dirname, '..', '.npmrc');
+    expect(existsSync(npmrc) ? readFileSync(npmrc, 'utf8') : '').not.toMatch(/^\s*node[-_]options\s*=/im);
   });
 });
