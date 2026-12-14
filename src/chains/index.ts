@@ -1388,6 +1388,18 @@ export function isXRPLChain(chainName: string): boolean {
 // ============================================================================
 
 /**
+ * The chain's own `tokens` entry for `tokenType`, never one it inherits.
+ *
+ * `tokens` is a plain object, so indexing it with a key that arrives from
+ * untyped JavaScript or JSON (`'constructor'`, `'toString'`, `'__proto__'`)
+ * returns a member of `Object.prototype` as if it were a token: no address
+ * and no decimals, and ethers' `parseUnits` reads missing decimals as 18.
+ */
+function ownToken(chain: ChainConfig, tokenType: TokenType): TokenConfig | undefined {
+  return chain.tokens && Object.hasOwn(chain.tokens, tokenType) ? chain.tokens[tokenType] : undefined;
+}
+
+/**
  * Get token configuration for a specific chain and token type
  * Falls back to USDC config if token not found (for backward compatibility)
  *
@@ -1403,8 +1415,9 @@ export function getTokenConfig(
   if (!chain) return undefined;
 
   // Try to get from tokens map first (new multi-token support)
-  if (chain.tokens && chain.tokens[tokenType]) {
-    return chain.tokens[tokenType];
+  const own = ownToken(chain, tokenType);
+  if (own) {
+    return own;
   }
 
   // Fall back to usdc config for backward compatibility
@@ -1520,7 +1533,7 @@ export function isTokenSupported(chainName: string, tokenType: TokenType): boole
   if (!chain) return false;
 
   // Check tokens map
-  if (chain.tokens && chain.tokens[tokenType]) {
+  if (ownToken(chain, tokenType)) {
     return true;
   }
 
@@ -1541,7 +1554,7 @@ export function isTokenSupported(chainName: string, tokenType: TokenType): boole
 export function getChainsByToken(tokenType: TokenType): ChainConfig[] {
   return Object.values(SUPPORTED_CHAINS).filter(chain => {
     if (!chain.x402.enabled) return false;
-    if (chain.tokens && chain.tokens[tokenType]) return true;
+    if (ownToken(chain, tokenType)) return true;
     if (tokenType === 'usdc') return true; // USDC is universal
     return false;
   });

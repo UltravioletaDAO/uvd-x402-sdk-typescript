@@ -545,6 +545,10 @@ export function buildPaymentRequirements(
 
   if (chain.networkType === 'hedera') {
     if (options.x402Version !== 2) throw new Error('Native Hedera supports only x402 v2');
+    // buildHederaRequirements always names native USDC as the asset, so any other
+    // tokenType would only change the decimals the amount is scaled by. Same
+    // refusal as the Python SDK's Hedera client.
+    if (tokenType !== 'usdc') throw new Error('Hedera payments support native USDC only; HBAR is for network fees');
     const native = buildHederaRequirements({ network: chain.name as HederaNetwork,
       payTo: recipient, amountAtomic: parseUnits(amount, token.decimals).toString(),
       maxTimeoutSeconds: Math.min(options.timeoutSeconds ?? 180, 180) });

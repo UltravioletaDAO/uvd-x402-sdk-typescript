@@ -27,6 +27,7 @@ import type {
   WalletAdapter,
   X402Version,
 } from '../../types';
+import { bytesToHex, randomBytes } from '@noble/hashes/utils';
 import { X402Error } from '../../types';
 import { chainToCAIP2, encodeBase64Json } from '../../utils';
 import { toAtomicUnits } from '../../utils/amount';
@@ -50,6 +51,19 @@ function base64ToUint8Array(base64: string): Uint8Array {
     bytes[i] = binary.charCodeAt(i);
   }
   return bytes;
+}
+
+/**
+ * Soroban authorization nonce from a cryptographic random generator.
+ *
+ * 53 random bits, so it stays an exact JavaScript number: the payload carries
+ * it as a JSON number and `encodePaymentHeader` refuses one past
+ * `Number.MAX_SAFE_INTEGER`. Same source as the wagmi adapter's EIP-3009 nonce:
+ * no `Math.random` fallback, and a runtime with no secure random source gets an
+ * error instead of a nonce.
+ */
+function sorobanNonce(): number {
+  return Number(BigInt.asUintN(53, BigInt('0x' + bytesToHex(randomBytes(8)))));
 }
 
 // Stellar configuration
@@ -231,8 +245,7 @@ export class StellarProvider implements WalletAdapter {
       const currentLedger = rpcData.result.sequence;
       const signatureExpirationLedger = currentLedger + 60; // ~5 minutes
 
-      // Generate random nonce
-      const nonce = Math.floor(Math.random() * Number.MAX_SAFE_INTEGER);
+      const nonce = sorobanNonce();
 
       // Build authorization for transfer(from, to, amount)
       const fromAddress = new Address(this.publicKey);

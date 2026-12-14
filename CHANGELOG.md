@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+## [2.118.1] - 2026-12-14
+
+### Fixed
+
+- `getTokenConfig`, `isTokenSupported` and `getChainsByToken` read only a chain's own `tokens` entries. A `tokenType` that names a member every object inherits (`'constructor'`, `'toString'`, `'__proto__'` and the rest of `Object.prototype`), which reaches them from untyped JavaScript or JSON, resolves no token: `undefined`, `false` and `[]`. So `buildPaymentRequirements` refuses it as unsupported (`Token constructor is not supported on base`). Measured on 2.118.0: those functions returned that member as if it were a token (`getChainsByToken` listed 26 chains), `buildPaymentRequirements` failed on EVM chains with `Invalid token decimals: undefined`, and on Hedera it returned requirements for native USDC with `maxAmountRequired` `1000000000000000000` for `"1.00"`.
+- On Hedera, `buildPaymentRequirements` refuses a `tokenType` other than `'usdc'` (`Hedera payments support native USDC only; HBAR is for network fees`), as the Python SDK's Hedera client does. The native Hedera requirements always name USDC as the asset, so another token from the registry would only have changed the decimals the amount was scaled by. Hedera registers only `usdc` today, so `tokenType: 'eurc'` there is still refused one step earlier, as an unsupported token.
+
+### Changed
+
+- `StellarProvider.signPayment` draws the Soroban authorization nonce from a cryptographic random generator, `randomBytes` of `@noble/hashes` (the source of the wagmi adapter's EIP-3009 nonce since 2.118.0), instead of `Math.random`. It is still a JSON number in the payload: 53 random bits, from 0 to `Number.MAX_SAFE_INTEGER`. A runtime with no secure random source gets a `PAYMENT_FAILED` error instead of a nonce.
+
+### Unchanged
+
+- Every `tokenType` a chain registers resolves to the same entry as in 2.118.0, and `'usdc'` still falls back to the chain's `usdc` entry. On Hedera, a call without `tokenType` returns the same requirements (`"1.00"` is `1000000` atomic USDC).
+
 ## [2.118.0] - 2026-12-14
 
 Thanks to @animus3d (#80).
