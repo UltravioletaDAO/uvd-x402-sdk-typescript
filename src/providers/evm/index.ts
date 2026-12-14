@@ -291,16 +291,8 @@ export class EVMProvider implements WalletAdapter {
     // Validate recipient address - prevents empty/invalid addresses
     validateRecipient(recipient, 'evm');
 
-    // Generate random nonce
-    const nonceBytes = new Uint8Array(32);
-    if (typeof window !== 'undefined' && window.crypto) {
-      window.crypto.getRandomValues(nonceBytes);
-    } else {
-      for (let i = 0; i < 32; i++) {
-        nonceBytes[i] = Math.floor(Math.random() * 256);
-      }
-    }
-    const nonce = ethers.hexlify(nonceBytes);
+    // Generate CSPRNG 32-byte EIP-3009 nonce (works across browsers and Node)
+    const nonce = ethers.hexlify(ethers.randomBytes(32));
 
     // How long this authorization stays settleable. This path has no client
     // config, so it is the payment's own window or the 300 s default.

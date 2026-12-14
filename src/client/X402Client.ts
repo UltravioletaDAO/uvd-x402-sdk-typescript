@@ -1129,16 +1129,8 @@ export class X402Client {
       );
     }
 
-    // Generate random nonce
-    const nonceBytes = new Uint8Array(32);
-    if (typeof window !== 'undefined' && window.crypto) {
-      window.crypto.getRandomValues(nonceBytes);
-    } else {
-      for (let i = 0; i < 32; i++) {
-        nonceBytes[i] = Math.floor(Math.random() * 256);
-      }
-    }
-    const nonce = ethers.hexlify(nonceBytes);
+    // Generate CSPRNG 32-byte EIP-3009 nonce (works across browsers and Node)
+    const nonce = ethers.hexlify(ethers.randomBytes(32));
 
     // How long this authorization stays settleable. Per payment first, then the
     // client's default, then 300 s -- see `resolveValiditySeconds`.
