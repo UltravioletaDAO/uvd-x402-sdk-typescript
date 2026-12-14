@@ -12,13 +12,13 @@
 
 ### Changed
 
-- `select` no longer receives offers on unknown networks: every offer it gets has a `chainName`.
+- `select` no longer receives offers on unknown networks: every offer it gets has a `chainName`. For CAIP-2 identifiers, the buyer checks that the namespace and reference match the chain's canonical identifier.
 - When no offer of a 402 is left to pay and at least one was skipped for its network, `fetch` still throws `CHAIN_NOT_SUPPORTED` without signing. It now names every skipped network, in the message and in `details.networks`; `details.unreadable` and `details.inexactAmounts` carry the offers it could not read. It is thrown before `maxAmount` and the purchase policy are applied: they used to judge the unknown offer first, so a ceiling below its price threw `PAYMENT_EXCEEDS_MAX`, and a policy could refuse it, before the network was checked.
 - An unknown network includes the CAIP-2 ids that `CAIP2_IDENTIFIERS` lists for seven EVM testnets the chain registry does not hold (`base-sepolia`, `ethereum-sepolia`, `polygon-amoy`, `arbitrum-sepolia`, `optimism-sepolia`, `celo-sepolia`, `avalanche-fuji`; `eip155:84532` is Base Sepolia). `caip2ToChain` still names them; `X402Client` could never switch to them, and now skips their offers like any other unknown network.
 
 ### Unchanged
 
-- Every registered chain and every alias resolves to the same entry as in 2.118.1, in any case, and so do the CAIP-2 ids both ways. A 402 whose offers are all on known networks is read, chosen and paid as before.
+- Every registered chain and every alias resolves to the same entry as in 2.118.1, in any case, and so do the CAIP-2 ids both ways. A 402 whose offers all use canonical identifiers or supported flat names or aliases is read, chosen and paid as before.
 
 ## [2.118.1] - 2026-12-14
 

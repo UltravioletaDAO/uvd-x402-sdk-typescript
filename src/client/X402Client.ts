@@ -785,7 +785,13 @@ export class X402Client {
       // cheapest-offer pick over a payable offer right beside it. Its network is
       // kept, so a challenge whose offers are ALL on such networks still says
       // which. Not counted as unreadable: the scheme is one this build pays.
-      if (chainName === null || !getChainByName(chainName)) {
+      // The general CAIP-2 resolver can fall back to a chain name in the
+      // reference. The buyer requires the identifier for the resolved chain.
+      if (
+        chainName === null ||
+        !getChainByName(chainName) ||
+        (network.includes(':') && chainToCAIP2(chainName) !== network)
+      ) {
         unknownNetworks.push(network);
         continue;
       }

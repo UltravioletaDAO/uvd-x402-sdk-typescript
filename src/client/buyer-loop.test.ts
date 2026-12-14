@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { X402Client } from './X402Client';
 import { decodeX402Header } from '../utils/x402';
-import { X402Error } from '../types';
+import { X402Error, type X402PaymentOffer } from '../types';
 
 /**
  * The buyer loop: `X402Client.fetch()`.
@@ -445,6 +445,80 @@ describe('X402Client.fetch - an offer on a network this SDK does not know', () =
 
     expect(seen).toEqual(['base']);
     expect(paidPayload(calls).network).toBe('base');
+  });
+
+  it.each([
+    'example:base',
+    'eip155:base',
+    'eip155:08453',
+    'HEDERA:MAINNET',
+  ])('filters %j from a v2 challenge before selecting and paying the canonical Base offer', async (network) => {
+    const client = await connectedClient();
+    const baseOffer = {
+      scheme: 'exact',
+      network: 'eip155:8453',
+      amount: '10000',
+      payTo: PAY_TO,
+      asset: BASE_OFFER.asset,
+    };
+    const { impl, calls } = scriptedFetch([
+      jsonResponse(402, {
+        x402Version: 2,
+        accepts: [{ ...baseOffer, network, amount: '1' }, baseOffer],
+      }),
+      jsonResponse(200, { data: 'paid' }),
+    ]);
+    const select = vi.fn((offers: X402PaymentOffer[]) => offers[0]);
+
+    const response = await client.fetch('https://api.example.com/data', { fetchImpl: impl, select });
+
+    expect(response.status).toBe(200);
+    expect(select).toHaveBeenCalledTimes(1);
+    expect(select).toHaveBeenCalledWith([
+      expect.objectContaining({ network: 'eip155:8453', chainName: 'base', amount: '10000' }),
+    ]);
+    const payload = paidPayload(calls);
+    expect(payload.x402Version).toBe(2);
+    expect(payload.network).toBe('eip155:8453');
+    expect(payload.payload.authorization).toMatchObject({ value: '10000', to: PAY_TO });
+  });
+
+  it('pays a v2 offer with an uppercase flat chain alias', async () => {
+    const client = await connectedClient();
+    const { impl, calls } = scriptedFetch([
+      jsonResponse(402, {
+        x402Version: 2,
+        accepts: [{ scheme: 'exact', network: 'SKALE', amount: '10000', payTo: PAY_TO }],
+      }),
+      jsonResponse(200, { data: 'paid' }),
+    ]);
+
+    const response = await client.fetch('https://api.example.com/data', { fetchImpl: impl });
+
+    expect(response.status).toBe(200);
+    const payload = paidPayload(calls);
+    expect(payload.network).toBe('eip155:1187947933');
+    expect(payload.payload.authorization.value).toBe('10000');
+  });
+
+  it('reports the original CAIP-2 identifier for an unregistered testnet', async () => {
+    const client = await connectedClient();
+    const network = 'eip155:84532';
+    const { impl, calls } = scriptedFetch([
+      jsonResponse(402, {
+        x402Version: 2,
+        accepts: [{ scheme: 'exact', network, amount: '1', payTo: PAY_TO }],
+      }),
+    ]);
+
+    await expect(
+      client.fetch('https://api.example.com/data', { fetchImpl: impl })
+    ).rejects.toMatchObject({
+      code: 'CHAIN_NOT_SUPPORTED',
+      message: expect.stringContaining(network),
+      details: { networks: [network] },
+    });
+    expect(calls).toHaveLength(1);
   });
 
   it('throws CHAIN_NOT_SUPPORTED naming every unknown network when no other offer is left', async () => {
