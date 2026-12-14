@@ -3,11 +3,13 @@
  *
  * Until 2.118.0 `StellarProvider.signPayment` drew it from `Math.random`. It now
  * takes 53 bits of `randomBytes` from `@noble/hashes`, the source the wagmi
- * adapter uses for its EIP-3009 nonce; in Node that is `globalThis.crypto`, the
- * object these tests control. Drives the real `signPayment` offline, as
- * `amount.test.ts` does: real `@stellar/stellar-sdk`, only the Soroban RPC and
- * Freighter stubbed.
+ * adapter uses for its EIP-3009 nonce. In Node, noble reads `node:crypto`'s
+ * `webcrypto` (the same object as `globalThis.crypto` from Node 19 on, which
+ * Node 18 lacks), so that is the object these tests control. Drives the real
+ * `signPayment` offline, as `amount.test.ts` does: real `@stellar/stellar-sdk`,
+ * only the Soroban RPC and Freighter stubbed.
  */
+import { webcrypto } from 'node:crypto';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { Keypair, xdr } from '@stellar/stellar-sdk';
 
@@ -75,7 +77,7 @@ describe('StellarProvider.signPayment Soroban nonce', () => {
 
   it('is the generator bytes cut to their low 53 bits', async () => {
     const fill = (pattern: (i: number) => number) =>
-      vi.spyOn(globalThis.crypto, 'getRandomValues').mockImplementation(<T extends ArrayBufferView | null>(array: T): T => {
+      vi.spyOn(webcrypto, 'getRandomValues').mockImplementation(<T extends ArrayBufferView | null>(array: T): T => {
         const bytes = new Uint8Array(array!.buffer, array!.byteOffset, array!.byteLength);
         bytes.forEach((_, i) => (bytes[i] = pattern(i)));
         return array;
@@ -93,7 +95,7 @@ describe('StellarProvider.signPayment Soroban nonce', () => {
     const random = forbidMathRandom();
     // Shadow the prototype's method with an own property, as a runtime without
     // WebCrypto would leave it; deleting the own property restores it.
-    Object.defineProperty(globalThis.crypto, 'getRandomValues', { value: undefined, configurable: true });
+    Object.defineProperty(webcrypto, 'getRandomValues', { value: undefined, configurable: true });
     try {
       const failure = await provider
         .signPayment({ recipient: RECIPIENT, amount: '1.00' }, STELLAR)
@@ -102,9 +104,9 @@ describe('StellarProvider.signPayment Soroban nonce', () => {
       expect((failure as X402Error).code).toBe('PAYMENT_FAILED');
       expect((failure as X402Error).message).toMatch(/crypto\.getRandomValues must be defined/);
     } finally {
-      delete (globalThis.crypto as { getRandomValues?: unknown }).getRandomValues;
+      delete (webcrypto as { getRandomValues?: unknown }).getRandomValues;
     }
     expect(random).not.toHaveBeenCalled();
-    expect(typeof globalThis.crypto.getRandomValues).toBe('function');
+    expect(typeof webcrypto.getRandomValues).toBe('function');
   });
 });

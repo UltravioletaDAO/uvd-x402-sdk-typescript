@@ -83,17 +83,21 @@ describe('buildPaymentRequirements multi-token support (#5)', () => {
         tokenType: 'eurc',
       })
     ).toThrow(/eurc.*not supported.*optimism/i);
+  });
 
+  // Hedera answers before the registry lookup, as the Python SDK's Hedera client
+  // does, so a token Hedera does not register gets the reason, not just "unsupported".
+  it.each(['eurc', 'hbar'])('Hedera refuses tokenType %j: native USDC only', (tokenType) => {
     expect(() =>
       buildPaymentRequirements({
         amount: '1.00',
-        recipient: RECIPIENT,
+        recipient: HEDERA_RECIPIENT,
         resource: RESOURCE,
         chainName: 'hedera',
-        tokenType: 'eurc',
+        tokenType: tokenType as TokenType,
         x402Version: 2,
       })
-    ).toThrow(/eurc.*not supported.*hedera/i);
+    ).toThrow('Hedera payments support native USDC only; HBAR is for network fees');
   });
 
   // buildHederaRequirements always names native USDC as the asset, so before
@@ -130,7 +134,7 @@ describe('buildPaymentRequirements multi-token support (#5)', () => {
           tokenType: key as unknown as TokenType,
           x402Version: 2,
         })
-      ).toThrow(`Token ${key} is not supported on hedera`);
+      ).toThrow('Hedera payments support native USDC only; HBAR is for network fees');
     }
   );
 

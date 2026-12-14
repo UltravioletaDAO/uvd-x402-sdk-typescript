@@ -5,11 +5,13 @@
  * untyped JavaScript or a JSON config. Measured on 2.118.0: `getTokenConfig`
  * returned `Object` for `'constructor'` and `Object.prototype` for `'__proto__'`,
  * `isTokenSupported` said `true`, `getChainsByToken` listed 26 chains, and on
- * Hedera `buildPaymentRequirements` asked for 10**18 atomic USDC for "1.00".
+ * Hedera `buildPaymentRequirements` asked for 10**18 atomic USDC for "1.00"
+ * (that last one is pinned in build-payment-requirements-multi-token.test.ts).
  */
 import { describe, expect, it } from 'vitest';
 import { buildPaymentRequirements } from '../backend';
-import { SUPPORTED_CHAINS, getChainsByToken, getTokenConfig, isTokenSupported } from './index';
+import { SUPPORTED_CHAINS, getChainsByToken, getEnabledChains, getTokenConfig, isTokenSupported } from './index';
+import { generatePaymentOptions } from '../utils/x402';
 import type { TokenType } from '../types';
 
 const INHERITED = [
@@ -53,6 +55,11 @@ describe('a tokenType inherited from Object.prototype resolves no token', () => 
         tokenType: 'constructor' as unknown as TokenType,
       })
     ).toThrow('Token constructor is not supported on base');
+  });
+
+  it('generatePaymentOptions skips them like any token a chain does not register', () => {
+    // 2.118.0 threw `Invalid token decimals: undefined` here.
+    expect(generatePaymentOptions(getEnabledChains(), '1.00', undefined, INHERITED)).toEqual([]);
   });
 
   it('a token the chain does register still resolves, and usdc still falls back to chain.usdc', () => {
