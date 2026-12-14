@@ -3,9 +3,11 @@ import {
   buildErc8004PaymentRequirements,
   buildPaymentRequirements,
 } from './index';
-import { getTokenConfig } from '../chains';
+import { SUPPORTED_CHAINS, getTokenConfig } from '../chains';
+import type { TokenType } from '../types';
 
 const RECIPIENT = '0x1111111111111111111111111111111111111111';
+const HEDERA_RECIPIENT = '0.0.1234';
 const RESOURCE = 'https://api.example.com/paid';
 
 describe('buildPaymentRequirements multi-token support (#5)', () => {
@@ -57,18 +59,18 @@ describe('buildPaymentRequirements multi-token support (#5)', () => {
     expect(ethReq.asset).toBe(ethPyusd.address);
     expect(ethReq.maxAmountRequired).toBe('1500000');
 
-    const bscUsdt = getTokenConfig('bsc', 'usdt');
-    if (bscUsdt) {
-      const bscReq = buildPaymentRequirements({
-        amount: '1.50',
-        recipient: RECIPIENT,
-        resource: RESOURCE,
-        chainName: 'bsc',
-        tokenType: 'usdt',
-      });
-      expect(bscReq.asset).toBe(bscUsdt.address);
-      expect(bscReq.maxAmountRequired).toBe('1500000000000000000');
-    }
+    // BSC registers no usdt; its Binance-Peg USDC is the 18-decimal token.
+    const bscUsdc = getTokenConfig('bsc', 'usdc')!;
+    expect(bscUsdc.decimals).toBe(18);
+    const bscReq = buildPaymentRequirements({
+      amount: '1.50',
+      recipient: RECIPIENT,
+      resource: RESOURCE,
+      chainName: 'bsc',
+      tokenType: 'usdc',
+    });
+    expect(bscReq.asset).toBe(bscUsdc.address);
+    expect(bscReq.maxAmountRequired).toBe('1500000000000000000');
   });
 
   it('throws instead of silently falling back to USDC when tokenType is unsupported on the chain', () => {
@@ -81,17 +83,71 @@ describe('buildPaymentRequirements multi-token support (#5)', () => {
         tokenType: 'eurc',
       })
     ).toThrow(/eurc.*not supported.*optimism/i);
+  });
 
+  // Hedera answers before the registry lookup, as the Python SDK's Hedera client
+  // does, so a token Hedera does not register gets the reason, not just "unsupported".
+  it.each(['eurc', 'hbar'])('Hedera refuses tokenType %j: native USDC only', (tokenType) => {
     expect(() =>
       buildPaymentRequirements({
         amount: '1.00',
-        recipient: RECIPIENT,
+        recipient: HEDERA_RECIPIENT,
         resource: RESOURCE,
         chainName: 'hedera',
-        tokenType: 'eurc',
+        tokenType: tokenType as TokenType,
         x402Version: 2,
       })
-    ).toThrow(/eurc.*not supported.*hedera/i);
+    ).toThrow('Hedera payments support native USDC only; HBAR is for network fees');
+  });
+
+  // buildHederaRequirements always names native USDC as the asset, so before
+  // 2.118.1 another token's decimals priced a USDC payment (measured on 2.118.0:
+  // "1.00" with an 18-decimal token asked for 10**18 atomic USDC).
+  it('Hedera refuses a tokenType other than usdc even when the registry lists it', () => {
+    const tokens = SUPPORTED_CHAINS['hedera:mainnet'].tokens!;
+    tokens.usdt = { address: '0.0.999999', decimals: 18, name: 'USDT', version: '' };
+    try {
+      expect(() =>
+        buildPaymentRequirements({
+          amount: '1.00',
+          recipient: HEDERA_RECIPIENT,
+          resource: RESOURCE,
+          chainName: 'hedera',
+          tokenType: 'usdt',
+          x402Version: 2,
+        })
+      ).toThrow('Hedera payments support native USDC only; HBAR is for network fees');
+    } finally {
+      delete tokens.usdt;
+    }
+  });
+
+  it.each(['constructor', 'toString', '__proto__'])(
+    'Hedera never prices tokenType %j from untyped JavaScript at 10**18',
+    (key) => {
+      expect(() =>
+        buildPaymentRequirements({
+          amount: '1.00',
+          recipient: HEDERA_RECIPIENT,
+          resource: RESOURCE,
+          chainName: 'hedera',
+          tokenType: key as unknown as TokenType,
+          x402Version: 2,
+        })
+      ).toThrow('Hedera payments support native USDC only; HBAR is for network fees');
+    }
+  );
+
+  it('Hedera without tokenType still asks for native USDC at 6 decimals', () => {
+    const req = buildPaymentRequirements({
+      amount: '1.00',
+      recipient: HEDERA_RECIPIENT,
+      resource: RESOURCE,
+      chainName: 'hedera',
+      x402Version: 2,
+    });
+    expect(req.asset).toBe('0.0.456858');
+    expect(req.maxAmountRequired).toBe('1000000');
   });
 
   it('forwards tokenType through buildErc8004PaymentRequirements', () => {

@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+## [2.118.1] - 2026-12-14
+
+### Fixed
+
+- `getTokenConfig`, `isTokenSupported` and `getChainsByToken` read only a chain's own `tokens` entries. A `tokenType` that names a member every object inherits (`'constructor'`, `'toString'`, `'__proto__'` and the rest of `Object.prototype`), which reaches them from untyped JavaScript or JSON, resolves no token: `undefined`, `false` and `[]`. So `buildPaymentRequirements` refuses it as unsupported (`Token constructor is not supported on base`), and `generatePaymentOptions` skips it, as it skips any token a chain does not register. Measured on 2.118.0: those functions returned that member as if it were a token (`getChainsByToken` listed 26 chains), `buildPaymentRequirements` on EVM chains and `generatePaymentOptions` on base failed with `Invalid token decimals: undefined`, and on Hedera `buildPaymentRequirements` returned requirements for native USDC with `maxAmountRequired` `1000000000000000000` for `"1.00"`.
+- On Hedera, `buildPaymentRequirements` refuses any `tokenType` other than `'usdc'` before looking it up in the registry, in the same order as the Python SDK's Hedera client and with its message: `Hedera payments support native USDC only; HBAR is for network fees`. The native Hedera requirements always name USDC as the asset, so another registered token would only have changed the decimals the amount was scaled by. A token Hedera does not register (`'eurc'`, `'hbar'`) was refused before as well, with `Token eurc is not supported on hedera`; only the message changes.
+
+### Changed
+
+- `StellarProvider.signPayment` draws the Soroban authorization nonce from a cryptographic random generator, `randomBytes` of `@noble/hashes` (the source of the wagmi adapter's EIP-3009 nonce since 2.118.0), instead of `Math.random`. It is still a JSON number in the payload: 53 random bits, from 0 to `Number.MAX_SAFE_INTEGER`. A runtime with no secure random source gets a `PAYMENT_FAILED` error instead of a nonce.
+
+### Unchanged
+
+- Every `tokenType` a chain registers resolves to the same entry as in 2.118.0, and `'usdc'` still falls back to the chain's `usdc` entry. On Hedera, a call without `tokenType` returns the same requirements (`"1.00"` is `1000000` atomic USDC).
+
 ## [2.118.0] - 2026-12-14
 
 Thanks to @animus3d (#80).
