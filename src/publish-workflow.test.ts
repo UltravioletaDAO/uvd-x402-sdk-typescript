@@ -1,5 +1,6 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { parse as parseNpmIni } from 'ini';
 import { describe, expect, it } from 'vitest';
 
 // publish.yml releases uvd-x402-sdk by npm trusted publishing (OIDC): no token, run by hand
@@ -444,6 +445,14 @@ function reachedScripts(words: string[]): string[] {
   if (words[1] === 'pack') return pack;
   if (words[1] === 'publish') return ['prepublishOnly', ...pack, 'prepublish', 'publish', 'postpublish'];
   return [];
+}
+
+// npm's project config reads top-level keys from this INI parser.
+function npmrcMaySetNodeOptions(source: string): boolean {
+  // npm expands environment references in keys after parsing, with the publishing job's environment.
+  return Object.keys(parseNpmIni(source)).some(
+    (key) => /^node[-_]options$/i.test(key) || /\$\{[^${}]+\}/.test(key),
+  );
 }
 
 describe('publish.yml: trusted publishing, run by hand from main, approved by the owner, tagged after', () => {
@@ -1102,10 +1111,35 @@ describe('publish.yml: trusted publishing, run by hand from main, approved by th
     }
   });
 
-  // npm also reads node-options from a .npmrc beside package.json, and puts it in NODE_OPTIONS of
-  // every script it runs in both jobs, over the heap ceiling (or with a --require).
+  it.each([
+    ['plain key', 'node-options=--max-old-space-size=4096'],
+    ['double-quoted key', '"node-options" = --max-old-space-size=4096'],
+    ['single-quoted key', "'node-options'=--max-old-space-size=4096"],
+    ['capitalized key with an underscore, BOM and CRLF', '\uFEFF  "NODE_OPTIONS" = --max-old-space-size=4096\r\n'],
+    ['array key', 'node-options[]=--max-old-space-size=4096'],
+    ['empty value', 'node-options='],
+    ['null value', 'node-options=null'],
+  ])("detects npm's node-options in .npmrc (%s)", (_name, npmrc) => {
+    expect(npmrcMaySetNodeOptions(npmrc)).toBe(true);
+  });
+
+  it('rejects an interpolated .npmrc key', () => {
+    expect(npmrcMaySetNodeOptions('${SETTING}=4096')).toBe(true);
+  });
+
+  it.each([
+    ['empty config', ''],
+    ['comments', '# node-options=4096\n; "node-options"=4096'],
+    ['an unrelated key and value', 'cache=./node-options'],
+    ['an interpolated value', 'cache=${CACHE_PATH}'],
+    ['a section entry', '[example]\nnode-options=4096'],
+  ])('accepts .npmrc with %s', (_name, npmrc) => {
+    expect(npmrcMaySetNodeOptions(npmrc)).toBe(false);
+  });
+
+  // A project .npmrc can override NODE_OPTIONS in npm lifecycle scripts.
   it("no .npmrc sets npm's node-options", () => {
     const npmrc = resolve(__dirname, '..', '.npmrc');
-    expect(existsSync(npmrc) ? readFileSync(npmrc, 'utf8') : '').not.toMatch(/^\s*node[-_]options\s*=/im);
+    expect(npmrcMaySetNodeOptions(existsSync(npmrc) ? readFileSync(npmrc, 'utf8') : '')).toBe(false);
   });
 });
