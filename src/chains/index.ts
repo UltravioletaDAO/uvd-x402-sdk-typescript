@@ -1207,11 +1207,25 @@ export function getChainById(chainId: number): ChainConfig | undefined {
 }
 
 /**
- * Get chain config by name (case-insensitive)
+ * `table`'s own entry for `key`, never a member every object inherits.
+ *
+ * The registry and its aliases are plain objects, so indexing them with a name
+ * such as `'constructor'` or `'__proto__'` answers with a member of
+ * `Object.prototype` instead of nothing. Same rule as `ownToken` below.
+ */
+function ownEntry<T>(table: Readonly<Record<string, T>>, key: string): T | undefined {
+  return Object.hasOwn(table, key) ? table[key] : undefined;
+}
+
+/**
+ * Get chain config by name (case-insensitive), or one of its `CHAIN_ALIASES`.
+ *
+ * Only the registry's own entries count: a name that is not a network of this
+ * SDK finds `undefined`, whatever members a plain object inherits.
  */
 export function getChainByName(name: string): ChainConfig | undefined {
   const key = name.toLowerCase();
-  return SUPPORTED_CHAINS[key] ?? SUPPORTED_CHAINS[CHAIN_ALIASES[key] ?? ''];
+  return ownEntry(SUPPORTED_CHAINS, key) ?? ownEntry(SUPPORTED_CHAINS, ownEntry(CHAIN_ALIASES, key) ?? '');
 }
 
 /**

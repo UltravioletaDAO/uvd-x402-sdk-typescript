@@ -322,7 +322,12 @@ export interface PaymentInfo {
 export interface X402PaymentOffer {
   /** Network exactly as the 402 wrote it (plain name or CAIP-2). */
   network: string;
-  /** SDK chain name the network resolved to, or null when unknown. */
+  /**
+   * SDK chain name the network resolved to, or null when unknown.
+   *
+   * `X402Client.fetch()` skips an offer on a network this SDK has no chain for,
+   * so every offer it hands to `select` carries one.
+   */
   chainName: string | null;
   /** Token contract address the resource wants paid, when it named one. */
   asset?: string;

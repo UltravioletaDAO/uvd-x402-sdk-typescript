@@ -455,8 +455,8 @@ function registeredChainId(network: string): bigint | undefined {
     return BigInt(reference);
   }
   const chain = getChainByName(name);
-  // The registry is a plain object: a name such as 'constructor' finds an
-  // Object.prototype member, which is no chain.
+  // getChainByName answers only the registry's own entries; the chainId check
+  // stays as a second guard against anything that is no chain.
   return typeof chain?.chainId === 'number' ? BigInt(chain.chainId) : undefined;
 }
 
