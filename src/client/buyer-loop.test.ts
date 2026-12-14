@@ -501,6 +501,51 @@ describe('X402Client.fetch - an offer on a network this SDK does not know', () =
     expect(payload.payload.authorization.value).toBe('10000');
   });
 
+  // Every registered chain outside EVM, by its canonical CAIP-2 identifier. The
+  // Base and alias rows above are all EVM: a check that only accepted `eip155:`
+  // identifiers would skip each of these as an unknown network and still pass
+  // them. Stellar reads USDC at 7 decimals, so the scale is checked per chain.
+  // `select` declines after checking the offer, because the wallet connected
+  // here signs EVM only.
+  it.each([
+    ['hedera:mainnet', 'hedera:mainnet', 6],
+    ['hedera:testnet', 'hedera:testnet', 6],
+    ['solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp', 'solana', 6],
+    ['svm:fogo', 'fogo', 6],
+    ['stellar:pubnet', 'stellar', 7],
+    ['near:mainnet', 'near', 6],
+    ['algorand:mainnet', 'algorand', 6],
+    ['algorand:testnet', 'algorand-testnet', 6],
+    ['sui:mainnet', 'sui', 6],
+    ['sui:testnet', 'sui-testnet', 6],
+  ] as const)(
+    'hands select() the v2 offer on %s as usable: chain %s, %i decimals',
+    async (network, chainName, decimals) => {
+      const client = await connectedClient();
+      const { impl, calls } = scriptedFetch([
+        jsonResponse(402, {
+          x402Version: 2,
+          accepts: [{ scheme: 'exact', network, amount: '1234567', payTo: PAY_TO }],
+        }),
+      ]);
+      const select = vi.fn((_offers: X402PaymentOffer[]): X402PaymentOffer | undefined => undefined);
+
+      await expect(
+        client.fetch('https://api.example.com/data', { fetchImpl: impl, select })
+      ).rejects.toMatchObject({
+        code: 'NO_ACCEPTABLE_PAYMENT',
+        message: 'No payment option selected for the 402 challenge',
+      });
+
+      expect(select).toHaveBeenCalledTimes(1);
+      expect(select.mock.calls[0][0]).toEqual([
+        expect.objectContaining({ network, chainName, amount: '1234567', decimals, payTo: PAY_TO }),
+      ]);
+      // The probe was the only call: nothing was signed or sent.
+      expect(calls).toHaveLength(1);
+    }
+  );
+
   it('reports the original CAIP-2 identifier for an unregistered testnet', async () => {
     const client = await connectedClient();
     const network = 'eip155:84532';
