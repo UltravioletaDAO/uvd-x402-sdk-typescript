@@ -12,6 +12,7 @@ const RECIPIENT = '0x2222222222222222222222222222222222222222';
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe('EIP-3009 32-byte CSPRNG nonce generation outside browsers (#3)', () => {
@@ -76,6 +77,9 @@ describe('EIP-3009 32-byte CSPRNG nonce generation outside browsers (#3)', () =>
   });
 
   it('wagmi createPaymentFromWalletClient generates 32-byte CSPRNG nonces without Math.random()', async () => {
+    // Node >= 19 has a global WebCrypto, which the old adapter used before falling back to
+    // Math.random(); without it, as on Node 18, only the CSPRNG import keeps Math.random() out.
+    vi.stubGlobal('crypto', undefined);
     const mathRandomSpy = vi
       .spyOn(Math, 'random')
       .mockImplementation(() => {

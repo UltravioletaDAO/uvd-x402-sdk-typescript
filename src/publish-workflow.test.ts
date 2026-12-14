@@ -1,5 +1,6 @@
-import { readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { parse as parseNpmIni } from 'ini';
 import { describe, expect, it } from 'vitest';
 
 // publish.yml releases uvd-x402-sdk by npm trusted publishing (OIDC): no token, run by hand
@@ -359,8 +360,41 @@ function publishWorkflowViolations(source: string, scripts: Record<string, strin
   for (const [name, job] of Object.entries(jobs)) {
     if (name !== publisher && mentions(job)) violations.push(`${SKIP_SQLITE} in job ${name}`);
   }
+
+  // The heap ceiling of the build, as in ci.yml: tsup's .d.ts worker dies with
+  // ERR_WORKER_OUT_OF_MEMORY on Node's default ceiling. `check` builds in its `npm run build` step
+  // and `publish` inside npm publish (prepublishOnly), so those two steps set NODE_OPTIONS to
+  // exactly HEAP_CEILING, and nothing else sets it: NODE_OPTIONS also takes --require, which in
+  // the job with id-token would run a file before npm publish. npm copies its `node-options`
+  // config over NODE_OPTIONS in the scripts it runs, and reads it from any npm_config_node_options
+  // whatever its case. So those two steps get exactly these env keys, the two jobs no env of their
+  // own, and nothing else in the workflow names node options.
+  const buildStep = steps(jobs.check).find((step) => at(step, 'run') === 'npm run build');
+  for (const [what, step, keys] of [
+    ['the npm run build step of job check', buildStep, 'NODE_OPTIONS'],
+    ['the npm publish step', publishStep, `NODE_OPTIONS,${SKIP_SQLITE}`],
+  ] as const) {
+    const env = at(step, 'env');
+    if (!isMap(env) || env.NODE_OPTIONS !== HEAP_CEILING) {
+      violations.push(`${what} does not set NODE_OPTIONS to exactly ${HEAP_CEILING}`);
+    } else if (Object.keys(env).sort().join() !== keys) {
+      violations.push(`${what} has env other than ${keys}`);
+    }
+  }
+  for (const name of ['check', publisher]) {
+    if (at(jobs[name], 'env') !== undefined) violations.push(`env in job ${name}`);
+  }
+  for (const [name, job] of Object.entries(jobs)) {
+    const elsewhere = [
+      at(job, 'env'),
+      ...steps(job).map((step) => (step === buildStep || step === publishStep ? at(step, 'run') : step)),
+    ];
+    if (/node[_-]options/i.test(JSON.stringify(elsewhere))) violations.push(`node options elsewhere in job ${name}`);
+  }
   return violations;
 }
+
+const HEAP_CEILING = '--max-old-space-size=6144';
 
 const SKIP_SQLITE = 'UVD_SKIP_SQLITE_WITHOUT_BINARY';
 const REBUILD = 'npm rebuild better-sqlite3';
@@ -411,6 +445,14 @@ function reachedScripts(words: string[]): string[] {
   if (words[1] === 'pack') return pack;
   if (words[1] === 'publish') return ['prepublishOnly', ...pack, 'prepublish', 'publish', 'postpublish'];
   return [];
+}
+
+// npm's project config reads top-level keys from this INI parser.
+function npmrcMaySetNodeOptions(source: string): boolean {
+  // npm expands environment references in keys after parsing, with the publishing job's environment.
+  return Object.keys(parseNpmIni(source)).some(
+    (key) => /^node[-_]options$/i.test(key) || /\$\{[^${}]+\}/.test(key),
+  );
 }
 
 describe('publish.yml: trusted publishing, run by hand from main, approved by the owner, tagged after', () => {
@@ -893,6 +935,93 @@ describe('publish.yml: trusted publishing, run by hand from main, approved by th
         ),
       'UVD_SKIP_SQLITE_WITHOUT_BINARY in job tag',
     ],
+    // The heap ceiling of the build: each edit drops it, or turns NODE_OPTIONS into something else.
+    [
+      'the build of the check job without the heap ceiling',
+      (s) =>
+        s.replace(
+          '        env:\n          NODE_OPTIONS: --max-old-space-size=6144\n        run: npm run build\n',
+          '        run: npm run build\n'
+        ),
+      'the npm run build step of job check does not set NODE_OPTIONS to exactly --max-old-space-size=6144',
+    ],
+    [
+      'npm publish, which builds in prepublishOnly, without the heap ceiling',
+      (s) =>
+        s.replace(
+          "          UVD_SKIP_SQLITE_WITHOUT_BINARY: '1'\n          NODE_OPTIONS: --max-old-space-size=6144\n",
+          "          UVD_SKIP_SQLITE_WITHOUT_BINARY: '1'\n"
+        ),
+      'the npm publish step does not set NODE_OPTIONS to exactly --max-old-space-size=6144',
+    ],
+    [
+      'a --require beside the heap ceiling of npm publish',
+      (s) =>
+        s.replace(
+          "'1'\n          NODE_OPTIONS: --max-old-space-size=6144\n",
+          "'1'\n          NODE_OPTIONS: --max-old-space-size=6144 --require ./x.js\n"
+        ),
+      'the npm publish step does not set NODE_OPTIONS to exactly --max-old-space-size=6144',
+    ],
+    [
+      'the heap ceiling written into the run of the build',
+      (s) =>
+        s.replace(
+          '        env:\n          NODE_OPTIONS: --max-old-space-size=6144\n        run: npm run build\n',
+          '        run: NODE_OPTIONS=--max-old-space-size=6144 npm run build\n'
+        ),
+      'the npm run build step of job check does not set NODE_OPTIONS',
+    ],
+    [
+      'NODE_OPTIONS on the install step of the publishing job',
+      (s) => s.replace(PUBLISH_CI, '$1run: npm ci --ignore-scripts\n        env:\n          NODE_OPTIONS: --require ./x.js\n'),
+      'node options elsewhere in job publish',
+    ],
+    [
+      'NODE_OPTIONS for the whole check job',
+      (s) =>
+        s.replace('    timeout-minutes: 20\n', '    timeout-minutes: 20\n    env:\n      NODE_OPTIONS: --require ./x.js\n'),
+      'env in job check',
+    ],
+    // npm's node-options config replaces NODE_OPTIONS in the scripts npm publish runs.
+    [
+      "npm's node-options beside the heap ceiling of npm publish",
+      (s) =>
+        s.replace(
+          '          NODE_OPTIONS: --max-old-space-size=6144\n        run: npm publish',
+          '          NODE_OPTIONS: --max-old-space-size=6144\n          npm_config_node_options: --require ./x.js\n' +
+            '        run: npm publish'
+        ),
+      'the npm publish step has env other than NODE_OPTIONS,UVD_SKIP_SQLITE_WITHOUT_BINARY',
+    ],
+    [
+      "npm's node-options, in capitals, beside the heap ceiling of the build",
+      (s) =>
+        s.replace(
+          '          NODE_OPTIONS: --max-old-space-size=6144\n        run: npm run build\n',
+          '          NODE_OPTIONS: --max-old-space-size=6144\n          NPM_CONFIG_NODE_OPTIONS: --require ./x.js\n' +
+            '        run: npm run build\n'
+        ),
+      'the npm run build step of job check has env other than NODE_OPTIONS',
+    ],
+    [
+      "npm's node-options for the whole publishing job",
+      (s) =>
+        s.replace(
+          '    environment: npm\n',
+          '    environment: npm\n    env:\n      npm_config_node_options: --require ./x.js\n'
+        ),
+      'env in job publish',
+    ],
+    [
+      "npm's node-options on the install step of the publishing job",
+      (s) =>
+        s.replace(
+          PUBLISH_CI,
+          '$1run: npm ci --ignore-scripts\n        env:\n          npm_config_node_options: --require ./x.js\n'
+        ),
+      'node options elsewhere in job publish',
+    ],
   ];
 
   it.each(mutations)('catches %s', (_name, mutate, expected) => {
@@ -980,5 +1109,37 @@ describe('publish.yml: trusted publishing, run by hand from main, approved by th
     for (const file of ['.github/workflows/ci.yml', 'package.json', ...configs]) {
       expect(readFileSync(resolve(root, file), 'utf8'), file).not.toContain(SKIP_SQLITE);
     }
+  });
+
+  it.each([
+    ['plain key', 'node-options=--max-old-space-size=4096'],
+    ['double-quoted key', '"node-options" = --max-old-space-size=4096'],
+    ['single-quoted key', "'node-options'=--max-old-space-size=4096"],
+    ['capitalized key with an underscore, BOM and CRLF', '\uFEFF  "NODE_OPTIONS" = --max-old-space-size=4096\r\n'],
+    ['array key', 'node-options[]=--max-old-space-size=4096'],
+    ['empty value', 'node-options='],
+    ['null value', 'node-options=null'],
+  ])("detects npm's node-options in .npmrc (%s)", (_name, npmrc) => {
+    expect(npmrcMaySetNodeOptions(npmrc)).toBe(true);
+  });
+
+  it('rejects an interpolated .npmrc key', () => {
+    expect(npmrcMaySetNodeOptions('${SETTING}=4096')).toBe(true);
+  });
+
+  it.each([
+    ['empty config', ''],
+    ['comments', '# node-options=4096\n; "node-options"=4096'],
+    ['an unrelated key and value', 'cache=./node-options'],
+    ['an interpolated value', 'cache=${CACHE_PATH}'],
+    ['a section entry', '[example]\nnode-options=4096'],
+  ])('accepts .npmrc with %s', (_name, npmrc) => {
+    expect(npmrcMaySetNodeOptions(npmrc)).toBe(false);
+  });
+
+  // A project .npmrc can override NODE_OPTIONS in npm lifecycle scripts.
+  it("no .npmrc sets npm's node-options", () => {
+    const npmrc = resolve(__dirname, '..', '.npmrc');
+    expect(npmrcMaySetNodeOptions(existsSync(npmrc) ? readFileSync(npmrc, 'utf8') : '')).toBe(false);
   });
 });

@@ -69,7 +69,13 @@ jobs:
       - name: Lint
         run: npm run lint
 
+      # tsup builds the .d.ts files in a worker thread that dies with ERR_WORKER_OUT_OF_MEMORY on
+      # Node's default heap ceiling; the worker inherits --max-old-space-size from NODE_OPTIONS.
+      # Same ceiling as the Build steps of ci.yml. The `publish` job builds again, inside npm
+      # publish (prepublishOnly), so its Publish step carries it too.
       - name: Build
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
         run: npm run build
 
       - name: Package smoke test
@@ -107,9 +113,12 @@ jobs:
       # There is no token to add here. prepublishOnly re-runs the gates and builds dist/ first.
       # This job runs no install script, so better-sqlite3 has no binary here: the variable lets
       # src/reputation/outbox.test.ts skip the suites that need it, which `check` ran on this commit.
+      # NODE_OPTIONS is the heap ceiling of the build that prepublishOnly runs (see Build in
+      # `check`), exactly that value: NODE_OPTIONS also takes --require, which would run a file here.
       - name: Publish
         env:
           UVD_SKIP_SQLITE_WITHOUT_BINARY: '1'
+          NODE_OPTIONS: --max-old-space-size=6144
         run: npm publish --provenance --access public
 
   # Runs only when `publish` succeeded (no `if` of its own). The run's commit is the one `check`

@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## [2.118.0] - 2026-12-14
+
+Thanks to @animus3d (#80).
+
+### Added
+
+- `buildPaymentRequirements` takes an optional `tokenType` (default `'usdc'`), which `buildErc8004PaymentRequirements` passes through: `asset` is that token's address in the chain registry (`getTokenConfig`) and `maxAmountRequired` is `amount` at that token's decimals. The amount is in the token's own unit, not in dollars: with `tokenType: 'eurc'`, `"5.00"` asks for 5 euros (`5000000`). A token the chain does not register throws (`Token eurc is not supported on optimism`) instead of falling back to USDC. A token that is not USD-pegged is still refused, except EURC when named explicitly, the same rule as `generatePaymentOptions`. `create402Response` and `createPaymentMiddleware` take it too, since they build their requirements from the same options. A buyer on `X402Client.fetch` passes the same `tokenType`: with another one the client refuses the offer (`NO_ACCEPTABLE_PAYMENT`) rather than sign a different asset.
+
+### Changed
+
+- The 32-byte EIP-3009 nonce comes from a cryptographic random generator in `X402Client.createPayment` (EVM chains) and `EVMProvider.signPayment`, through `ethers.randomBytes`, and in the wagmi adapter (`createPaymentFromWalletClient` and the helpers built on it), through `randomBytes` of `@noble/hashes`. Before, the first two used `Math.random` wherever there was no `window.crypto` (Node, for example), and the wagmi adapter wherever there was no global `crypto` (Node 18). The nonce is still `0x` + 64 hex digits. A runtime with no secure random source now gets an error instead of a nonce. Outside Node both libraries look that source up when the SDK is loaded, so a polyfill (React Native, for example) has to be installed before the SDK is imported.
+
+### Unchanged
+
+- Without `tokenType`, `buildPaymentRequirements` returns what 2.117.0 returned on every chain: the default resolves to each chain's `usdc` entry (same address, decimals and USD peg), so a chain whose `usdc` entry is not USD-pegged (XRPL's native XRP) is still refused.
+
 ## [2.117.0] - 2026-11-30
 
 ### Added

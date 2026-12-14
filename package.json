@@ -1,6 +1,6 @@
 {
   "name": "uvd-x402-sdk",
-  "version": "2.117.0",
+  "version": "2.118.0",
   "description": "x402 Payment SDK - Gasless crypto payments across 31 networks via Ultravioleta facilitator. Supports EVM (including HashKey Chain, Scroll, SKALE Base, Robinhood Chain, Arc mainnet + testnet), Solana, Fogo, Stellar, NEAR, Algorand, Sui, XRP Ledger, and native Hedera mainnet + testnet. Features: ERC-8004 Trustless Agents, Escrow/Refunds, multi-stablecoin (USDC, EURC, AUSD, PYUSD, USDT, USDG).",
   "author": "Ultravioleta DAO <ultravioletadao@gmail.com>",
   "license": "MIT",
@@ -306,6 +306,7 @@
     "@solana/web3.js": "^1.98.4",
     "@stellar/freighter-api": "^6.0.1",
     "@stellar/stellar-sdk": "^14.4.2",
+    "@types/ini": "4.1.1",
     "@types/node": "^22.0.0",
     "@types/react": "^19.2.7",
     "@x402/core": "2.28.0",
@@ -314,6 +315,7 @@
     "dotenv": "^17.3.1",
     "eslint": "^9.0.0",
     "hono": "^4.12.9",
+    "ini": "5.0.0",
     "lute-connect": "^1.4.2",
     "rimraf": "^6.0.0",
     "tsup": "^8.3.0",
