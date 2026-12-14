@@ -162,19 +162,20 @@ export class X402Client {
       ...config,
     };
 
-    // Apply custom RPC overrides
+    // Apply custom RPC overrides, to the registry's own chains only: any other
+    // key is ignored.
     if (config.rpcOverrides) {
       for (const [chainName, rpcUrl] of Object.entries(config.rpcOverrides)) {
-        if (SUPPORTED_CHAINS[chainName]) {
+        if (Object.hasOwn(SUPPORTED_CHAINS, chainName)) {
           SUPPORTED_CHAINS[chainName].rpcUrl = rpcUrl;
         }
       }
     }
 
-    // Apply custom chain configurations
+    // Apply custom chain configurations (same rule)
     if (config.customChains) {
       for (const [chainName, chainConfig] of Object.entries(config.customChains)) {
-        if (SUPPORTED_CHAINS[chainName]) {
+        if (Object.hasOwn(SUPPORTED_CHAINS, chainName)) {
           Object.assign(SUPPORTED_CHAINS[chainName], chainConfig);
         }
       }
@@ -491,6 +492,23 @@ export class X402Client {
       // where "no usable payment options" sends the caller hunting a bug in its
       // own code. A seller that sent none at all is the other fact, and keeps the
       // error it always had.
+      //
+      // Offers on networks this SDK has no chain for were skipped while reading.
+      // When nothing payable is left they are the answer, as they were when they
+      // still sat in `offers`: the seller asked for a chain this build cannot pay.
+      // The other offers it could not use travel in `details` too.
+      if (challenge.unknownNetworks.length > 0) {
+        throw new X402Error(
+          '402 has no offer this SDK can pay; it asked for payment on networks this ' +
+            `SDK does not know: ${JSON.stringify(challenge.unknownNetworks)}`,
+          'CHAIN_NOT_SUPPORTED',
+          {
+            networks: challenge.unknownNetworks,
+            unreadable: challenge.unreadable,
+            inexactAmounts: challenge.inexactAmounts,
+          }
+        );
+      }
       const unreadableCount = challenge.unreadableCount ?? challenge.unreadable.length;
       if (unreadableCount > 0) {
         const refusal = noReadableOffer(challenge.unreadable);
@@ -562,6 +580,8 @@ export class X402Client {
       amount: String(approval.amount),
     });
 
+    // `parse402` already skipped every offer on a network without a chain, so
+    // this is reached only by an offer a custom `select` built itself.
     if (!chosen.chainName) {
       throw new X402Error(
         `402 asked for payment on unknown network '${chosen.network}'`,
@@ -672,7 +692,7 @@ export class X402Client {
   private parse402(
     body: unknown,
     tokenType: TokenType
-  ): ReadChallenge & { version: X402Version; inexactAmounts: string[] } {
+  ): ReadChallenge & { version: X402Version; inexactAmounts: string[]; unknownNetworks: string[] } {
     const doc = (body ?? {}) as Record<string, unknown>;
     const version: X402Version = Number(doc.x402Version) === 2 ? 2 : 1;
 
@@ -685,6 +705,8 @@ export class X402Client {
     const offers: X402PaymentOffer[] = [];
     const unreadable: string[] = [];
     const inexactAmounts: string[] = [];
+    /** Networks of offers skipped because this SDK has no chain for them. */
+    const unknownNetworks: string[] = [];
     let unreadableCount = 0;
 
     /** Count an entry this build cannot pay, by scheme name when it has one. */
@@ -758,6 +780,16 @@ export class X402Client {
 
       const chainName = getChainByName(network) ? network : caip2ToChain(network);
 
+      // An offer on a network this SDK has no chain for is skipped, not kept: it
+      // cannot be paid (switching to it is refused), and kept it could win the
+      // cheapest-offer pick over a payable offer right beside it. Its network is
+      // kept, so a challenge whose offers are ALL on such networks still says
+      // which. Not counted as unreadable: the scheme is one this build pays.
+      if (chainName === null || !getChainByName(chainName)) {
+        unknownNetworks.push(network);
+        continue;
+      }
+
       // The seller's settlement window, when it declared a usable one. Anything
       // that is not a finite number counts as NOT declared instead of making the
       // offer unreadable: price, payee and network are intact, and the client's
@@ -784,7 +816,7 @@ export class X402Client {
         ? (doc.extensions as Record<string, unknown>)
         : undefined;
 
-    return { version, offers, unreadable, unreadableCount, extensions, inexactAmounts };
+    return { version, offers, unreadable, unreadableCount, extensions, inexactAmounts, unknownNetworks };
   }
 
   /**
@@ -792,11 +824,10 @@ export class X402Client {
    *
    * Not cosmetic: BSC USDC has 18 and everyone else's has 6, so reading every
    * price at 6 makes one chain look 10^12 times cheaper than it is and the
-   * cheapest offer gets chosen wrong. Falls back to 6 only when the chain is
-   * unknown -- and an unknown chain cannot be paid anyway.
+   * cheapest offer gets chosen wrong. `parse402` only asks for a chain the
+   * registry has; an offer on any other network was skipped before this.
    */
-  private static offerDecimals(chainName: string | null, tokenType: TokenType): number {
-    if (!chainName) return 6;
+  private static offerDecimals(chainName: string, tokenType: TokenType): number {
     const token = getTokenConfig(chainName, tokenType);
     if (token) return token.decimals;
     return getChainByName(chainName)?.usdc.decimals ?? 6;
