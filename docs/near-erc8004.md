@@ -50,6 +50,13 @@ so the other verifier normally answers `E12`, and if the same terms were also
 locked in its own escrow it reads that other payment; pass `escrow` and the SDK
 refuses the crossed pair before signing.
 
+Upgrading to 2.119.0: `v3.arras-escrow.near` is a registered escrow now, so
+`nearErc8004Verifier('near:mainnet', 'v3.arras-escrow.near')` returns
+`payment-proof-v3.arras-escrow.near` instead of throwing, and the builders take
+v3 as `escrow`. A consumer test that used v3 as its example of an escrow the SDK
+does not register turns red with this release: use an account the SDK does not
+list, such as `v4.arras-escrow.near`, as this SDK's own tests now do.
+
 A payment ID does not say which escrow it was paid in, so the proof helpers
 accept any verifier of the table for the network. Pass the payment's escrow as
 `escrow` to `buildNearErc8004GiveFeedbackWithProof`,
