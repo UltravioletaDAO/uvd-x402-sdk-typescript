@@ -14,8 +14,8 @@ import fixture from './vectors/near-erc8004.json';
  */
 const net = 'near:mainnet' as const;
 const t = r.NEAR_ERC8004_CONTRACTS[net];
-const V1 = 'erc8004-verifier.arras-escrow.near', V2 = 'payment-proof.arras-escrow.near';
-const E1 = 'v1.arras-escrow.near', E2 = 'v2.arras-escrow.near';
+const V1 = 'erc8004-verifier.arras-escrow.near', V2 = 'payment-proof.arras-escrow.near', V3 = 'payment-proof-v3.arras-escrow.near';
+const E1 = 'v1.arras-escrow.near', E2 = 'v2.arras-escrow.near', E3 = 'v3.arras-escrow.near';
 const CROSSED = "Verifier is not the one of the payment's escrow";
 const UNREGISTERED_ESCROW = 'escrow is not a registered Arras contract for this network';
 const MEASURED_V2_CONFIG = Object.freeze({
@@ -77,7 +77,7 @@ afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 describe('Arras v2 rates through payment-proof.arras-escrow.near (2.116.0)', () => {
   it('maps each mainnet escrow to its own verifier; testnet and NEAR_ERC8004_CONTRACTS are unchanged', () => {
     expect(r.NEAR_ERC8004_ESCROW_VERIFIERS).toEqual({
-      'near:mainnet': { [E1]: V1, [E2]: V2 },
+      'near:mainnet': { [E1]: V1, [E2]: V2, [E3]: V3 },
       'near:testnet': { 'arras-v1b-1101.testnet': 'erc8004-verifier.arras-dev.testnet' },
     });
     expect(r.nearErc8004Verifier(net, E1)).toBe(V1);
@@ -172,7 +172,7 @@ describe('Arras v2 rates through payment-proof.arras-escrow.near (2.116.0)', () 
     expect(() => r.buildNearErc8004Register({ ...options(), escrow: E1 })).toThrow('escrow applies only to payment-proof calls');
     expect(() => r.buildNearErc8004Transaction('revoke_feedback', { ...options(), escrow: E1 }, { agent_id: '0', feedback_index: '1' }))
       .toThrow('escrow applies only to payment-proof calls');
-    for (const escrow of ['arras-v1b-1101.testnet', 'v3.arras-escrow.near', V2, '', 'V2.ARRAS-ESCROW.NEAR', ' v2.arras-escrow.near', 'constructor', '__proto__', null, 2]) {
+    for (const escrow of ['arras-v1b-1101.testnet', 'v4.arras-escrow.near', V2, '', 'V2.ARRAS-ESCROW.NEAR', ' v2.arras-escrow.near', 'constructor', '__proto__', null, 2]) {
       expect(() => r.buildNearErc8004GiveFeedbackWithProof({ ...options(), ...feedback, escrow, verifier: V2, proof: V2_PAYMENT } as any))
         .toThrow(UNREGISTERED_ESCROW);
       expect(() => r.buildNearErc8004VerifyFeedbackProof({ ...options(config(MEASURED_V2_CONFIG)), escrow, client: 'payer.near', proof: V2_PAYMENT } as any))

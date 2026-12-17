@@ -451,6 +451,6 @@ describe('exports', () => {
     expect(near.verifyOperatorTicket).toBe(verifyOperatorTicket);
     expect(near.checkOperatorTicket).toBe(checkOperatorTicket);
     expect(near.operatorTicketMessage).toBe(operatorTicketMessage);
-    expect(near.NEAR_ESCROW_V2_CONTRACTS['near:mainnet']).toEqual(['v2.arras-escrow.near']);
+    expect(near.NEAR_ESCROW_V2_CONTRACTS['near:mainnet']).toEqual(['v2.arras-escrow.near', 'v3.arras-escrow.near']);
   }, 60_000); // the first import of the near index transforms the provider and its types: slow on a loaded runner
 });

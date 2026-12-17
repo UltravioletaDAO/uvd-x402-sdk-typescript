@@ -142,6 +142,14 @@ add('crossed verifier refused', 'if (through !== nearErc8004Verifier(o.network, 
 add('payment escrow registered with a verifier', 'through !== nearErc8004Verifier(o.network, o.escrow)', 'through !== escrowVerifier(o.network, o.escrow)');
 add('builders forward escrow', 'deposit, gas, nowNs, escrow }, args', 'deposit, gas, nowNs }, args');
 add('signing forwards escrow', 'nowNs: options.nowNs, escrow: options.escrow }', 'nowNs: options.nowNs }');
+// 2.119.0: the v3 row (Arras v3, payment-proof-v3.arras-escrow.near). The v1 and v2 rows do not move.
+add('v3 row registered', "'v3.arras-escrow.near': 'payment-proof-v3.arras-escrow.near'", "'v3.arras-escrow.near': null", verifiers);
+add('v3 row is not v2 verifier', "'v3.arras-escrow.near': 'payment-proof-v3.arras-escrow.near'", "'v3.arras-escrow.near': 'payment-proof.arras-escrow.near'", verifiers);
+add('v3 row is not v1 verifier', "'v3.arras-escrow.near': 'payment-proof-v3.arras-escrow.near'", "'v3.arras-escrow.near': 'erc8004-verifier.arras-escrow.near'", verifiers);
+add('v3 row present', "\n    'v3.arras-escrow.near': 'payment-proof-v3.arras-escrow.near',", '', verifiers);
+add('v3 row keyed by v3', "'v3.arras-escrow.near': 'payment-proof-v3.arras-escrow.near'", "'v4.arras-escrow.near': 'payment-proof-v3.arras-escrow.near'", verifiers);
+add('v2 row is not v3 verifier', "'v2.arras-escrow.near': 'payment-proof.arras-escrow.near'", "'v2.arras-escrow.near': 'payment-proof-v3.arras-escrow.near'", verifiers);
+add('v1 row is not v3 verifier', "'v1.arras-escrow.near': 'erc8004-verifier.arras-escrow.near'", "'v1.arras-escrow.near': 'payment-proof-v3.arras-escrow.near'", verifiers);
 
 // Preserve the external review IDs so its formerly surviving mutants can be replayed verbatim.
 const review = (id, label, before, after) => add(label, before, after, main, id);
@@ -169,7 +177,7 @@ const chosen = process.argv.slice(2);
 const selected = mutations.filter(m=>!chosen.length||chosen.includes(m.id));
 const env={...process.env,HTTP_PROXY:'http://127.0.0.1:9',HTTPS_PROXY:'http://127.0.0.1:9',NO_PROXY:'127.0.0.1,localhost'};
 const test=()=>spawnSync(process.execPath,['node_modules/vitest/vitest.mjs','run','src/providers/near/erc8004.test.ts','src/providers/near/erc8004-escrow-verifiers.test.ts',
-  'src/providers/near/erc8004-v2-verifier.test.ts','src/providers/near/erc8004-pending-verifier.test.ts'],{encoding:'utf8',timeout:120000,env});
+  'src/providers/near/erc8004-v2-verifier.test.ts','src/providers/near/erc8004-v3-verifier.test.ts','src/providers/near/erc8004-pending-verifier.test.ts'],{encoding:'utf8',timeout:120000,env});
 const baseline=test();if(baseline.status!==0)throw new Error('Unmutated tests failed: '+baseline.stdout+baseline.stderr);
 const failures=[];
 for(const m of selected){
