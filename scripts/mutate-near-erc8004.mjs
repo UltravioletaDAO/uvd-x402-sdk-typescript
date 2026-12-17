@@ -186,7 +186,9 @@ for(const m of selected){
   finally{git('checkout','--',m.file);}
   const output=(result.stdout||'')+(result.stderr||''), timeout=result.error?.code==='ETIMEDOUT';
   const invalid=/Transform failed|Failed Suites/.test(output),killed=timeout||(result.status!==0&&!invalid);
-  console.log(`${m.id} | ${m.label} | ${timeout?'KILLED (timeout 120s)':killed?'KILLED':invalid?'INVALID':'SURVIVED'}`);
+  // The first failing test, by name (` FAIL  <file> > <describe> > <test>`), and how many more failed.
+  const named=[...new Set([...output.matchAll(/^ FAIL {2}(\S+ > .+)$/gm)].map(x=>x[1].trim()))];
+  console.log(`${m.id} | ${m.label} | ${timeout?'KILLED (timeout 120s)':killed?'KILLED':invalid?'INVALID':'SURVIVED'}${named.length?` | ${named[0]}${named.length>1?` (+${named.length-1})`:''}`:''}`);
   if(!killed){failures.push(m.id);console.log(output.slice(-1000));}
 }
 if(git('status','--porcelain').trim())throw new Error('Mutation restore left changes');

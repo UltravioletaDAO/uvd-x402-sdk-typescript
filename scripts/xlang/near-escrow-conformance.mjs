@@ -57,6 +57,14 @@ const v2Escrow = sdk.NEAR_ESCROW_V2_CONTRACTS['near:mainnet'][0];
 const v2Authorization = await sdk.signEscrowAuthorization({ network: 'near:mainnet', signer, senderId: v3.payer,
   escrowContract: v2Escrow, token: sdk.NEAR_ESCROW_TOKENS['near:mainnet'], amount: v3.amount,
   msg: { ...v3, dispute_deadline: v3.release_deadline, operator_ticket: t1Ticket }, nonce: '7', maxBlockHeight: '100000000' });
+// Arras v3 (2.119.0): v2's code in v3.arras-escrow.near. A ticket for v3 with the vector key, and one ticketed
+// authorization to v3. It needs v3 registered in both runtimes.
+const v3Escrow = 'v3.arras-escrow.near';
+const v3Ticket = await sdk.signOperatorTicket({ signer: operator, contract: v3Escrow, subject: { payment: { payment_id: v3.payment_id } },
+  expiry: t1.expiry, now: 0n });
+const v3Authorization = await sdk.signEscrowAuthorization({ network: 'near:mainnet', signer, senderId: v3.payer,
+  escrowContract: v3Escrow, token: sdk.NEAR_ESCROW_TOKENS['near:mainnet'], amount: v3.amount,
+  msg: { ...v3, dispute_deadline: v3.release_deadline, operator_ticket: v3Ticket }, nonce: '7', maxBlockHeight: '100000000' });
 
 // Policy parity: each case must be refused before the signer runs, in both runtimes.
 const authorize = (v, net) => ({ method: 'authorize', token: v.token, amount: v.amount, msg: v, network: net, senderId: v.payer });
@@ -69,6 +77,9 @@ const cases = [
   { method: 'withdraw', args: {}, network: 'near:mainnet', senderId: v3.payer, escrowContract: 'arras.near', nonce: '7', maxBlockHeight: '100000000' },
   { ...authorize(v1, network), escrowContract: 'evil-sink.testnet', nonce: '7', maxBlockHeight: '100000000' },
   { method: 'withdraw', args: {}, network, senderId: v1.payer, escrowContract, nonce: '100000000', maxBlockHeight: '100' },
+  // Arras v3: a lookalike on mainnet, and v3 on testnet (no testnet v3 is registered).
+  { ...authorize(v3, 'near:mainnet'), escrowContract: 'V3.ARRAS-ESCROW.NEAR', nonce: '7', maxBlockHeight: '100000000' },
+  { ...authorize(v1, network), escrowContract: v3Escrow, nonce: '7', maxBlockHeight: '100000000' },
 ];
 async function refused(c) {
   let calls = 0;
@@ -95,6 +106,7 @@ if (py.error) throw py.error;
 assert.equal(py.status, 0, `Python Arras counterpart failed: ${py.stderr}`);
 assert.deepEqual(JSON.parse(py.stdout), { results, minGas: String(sdk.NEAR_ESCROW_MIN_GAS), maxGas: String(sdk.NEAR_ESCROW_MAX_GAS),
   contracts: JSON.parse(JSON.stringify(sdk.NEAR_ESCROW_CONTRACTS)), v2Contracts: JSON.parse(JSON.stringify(sdk.NEAR_ESCROW_V2_CONTRACTS)),
-  tickets, v2Msgs, v2Authorization, refusals, fixtureHash: createHash('sha256').update(raw).digest('hex') });
-console.log(`NEAR TS/PY: frozen fixture bytes, V-1..V-3 msg/preimage/payment IDs, 21 signed delegates, the v1 and v2 contract registries, `
-  + `tickets T-1/T-2 (bytes, signatures, live and expired checks), 3 canonical v2 msgs, 1 signed v2 authorization and ${cases.length} pre-signature refusals match exactly.`);
+  tickets, v2Msgs, v2Authorization, v3Ticket, v3Authorization, refusals, fixtureHash: createHash('sha256').update(raw).digest('hex') });
+console.log(`NEAR TS/PY: frozen fixture bytes, V-1..V-3 msg/preimage/payment IDs, 21 signed delegates, the v1, v2 and v3 contract registries, `
+  + `tickets T-1/T-2 (bytes, signatures, live and expired checks), 3 canonical v2 msgs, 1 signed v2 authorization, the v3 ticket and `
+  + `1 signed v3 authorization, and ${cases.length} pre-signature refusals match exactly.`);

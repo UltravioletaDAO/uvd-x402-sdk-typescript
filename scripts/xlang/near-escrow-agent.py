@@ -80,11 +80,21 @@ v2_options = sdk.NearEscrowDelegateOptions(
 v2_authorization = sdk.sign_escrow_authorization(
     v2_options, token=sdk.NEAR_ESCROW_TOKENS['near:mainnet'], amount=v3['amount'],
     msg={**v3, 'dispute_deadline': v3['release_deadline'], 'operator_ticket': t1_ticket})
+# Arras v3: the same ticket and authorization as near-escrow-conformance.mjs, toward v3.arras-escrow.near.
+v3_escrow = 'v3.arras-escrow.near'
+v3_ticket = sdk.sign_operator_ticket(operator, contract=v3_escrow, subject={'payment': {'payment_id': v3['payment_id']}},
+                                     expiry=t1['expiry'], now_ns=0)
+v3_options = sdk.NearEscrowDelegateOptions(
+    network='near:mainnet', signer=sdk.NearEd25519Signer(bytes(range(32))), sender_id=v3['payer'],
+    escrow_contract=v3_escrow, nonce='7', max_block_height='100000000')
+v3_authorization = sdk.sign_escrow_authorization(
+    v3_options, token=sdk.NEAR_ESCROW_TOKENS['near:mainnet'], amount=v3['amount'],
+    msg={**v3, 'dispute_deadline': v3['release_deadline'], 'operator_ticket': v3_ticket})
 
 fixture = Path(sys.argv[1]) / 'tests/fixtures/near-escrow.json'
 print(json.dumps(dict(results=results, minGas=str(sdk.NEAR_ESCROW_MIN_GAS), maxGas=str(sdk.NEAR_ESCROW_MAX_GAS),
     contracts={net: list(rows) for net, rows in sdk.NEAR_ESCROW_CONTRACTS.items()},
     v2Contracts={net: list(rows) for net, rows in sdk.NEAR_ESCROW_V2_CONTRACTS.items()},
-    tickets=tickets, v2Msgs=v2_msgs, v2Authorization=v2_authorization,
+    tickets=tickets, v2Msgs=v2_msgs, v2Authorization=v2_authorization, v3Ticket=v3_ticket, v3Authorization=v3_authorization,
     refusals=[refused(case) for case in request['cases']],
     fixtureHash=hashlib.sha256(fixture.read_bytes()).hexdigest())))

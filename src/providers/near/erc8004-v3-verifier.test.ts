@@ -113,9 +113,11 @@ describe('Arras v3 rates through payment-proof-v3.arras-escrow.near (2.119.0)', 
       await expect(lying.getVerifierConfig(V3)).rejects.toThrow('Config contract binding mismatch');
       await expect(lying.getConfig(V3)).rejects.toThrow('Config contract binding mismatch');
     }
-    for (const patch of [{ escrow: 'V3.ARRAS-ESCROW.NEAR' }, { contract: 'erc8004-payment-proof' }, { min_gas_verify: '24999999999999' }]) {
+    // Not a valid account, another contract, gas below the SDK's floor: refused by the schema or the gas range.
+    for (const [patch, message] of [[{ escrow: 'V3.ARRAS-ESCROW.NEAR' }, 'Invalid verifier_config response'],
+      [{ contract: 'erc8004-payment-proof' }, 'Invalid verifier_config response'], [{ min_gas_verify: '24999999999999' }, 'Invalid config gas range']] as const) {
       const lying = new r.NearErc8004Client({ network: net, rpc: rpcFor({ ...answers(), [V3]: { ...EXPECTED_V3_CONFIG, ...patch } }) });
-      await expect(lying.getVerifierConfig(V3)).rejects.toThrow();
+      await expect(lying.getVerifierConfig(V3)).rejects.toThrow(message);
     }
   });
 

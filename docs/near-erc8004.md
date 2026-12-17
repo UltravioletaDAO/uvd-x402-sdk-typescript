@@ -43,9 +43,12 @@ account in this table, never by what its `get_config` says. A row that is
 The Arras v3 verifier, `payment-proof-v3.arras-escrow.near` (2.119.0), is v2's
 verifier wasm with `new({"escrow": "v3.arras-escrow.near"})`: the same
 `get_config` fields and gas, reading `v3.arras-escrow.near`. Each of the two
-reads only its own escrow, so a v3 payment goes through
+reads only its own escrow: rate a v3 payment through
 `payment-proof-v3.arras-escrow.near` and a v2 payment through
-`payment-proof.arras-escrow.near`, never the other way around.
+`payment-proof.arras-escrow.near`. A payment ID does not include the contract,
+so the other verifier normally answers `E12`, and if the same terms were also
+locked in its own escrow it reads that other payment; pass `escrow` and the SDK
+refuses the crossed pair before signing.
 
 A payment ID does not say which escrow it was paid in, so the proof helpers
 accept any verifier of the table for the network. Pass the payment's escrow as
