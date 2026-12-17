@@ -84,19 +84,23 @@ export const NEAR_ESCROW_TOKENS: Readonly<Record<NearEscrowNetwork, string>> = O
  * The Arras escrow deployments this SDK signs for, per network. Any other escrowContract is refused before the
  * signer is called, for authorization and lifecycle alike: a signed delegate can be relayed by anyone, so a 402
  * server must not be able to point it at its own account. Only deployed, keyless Arras contracts are registered:
- * v1 first, then v2 (`NEAR_ESCROW_V2_CONTRACTS`).
+ * v1 first, then v2 and v3 (`NEAR_ESCROW_V2_CONTRACTS`). A payment settles in the contract where it was locked, so a
+ * new version joins the list and the older ones stay.
  */
 export const NEAR_ESCROW_CONTRACTS: Readonly<Record<NearEscrowNetwork, readonly string[]>> = Object.freeze({
   'near:testnet': Object.freeze(['arras-v1b-1101.testnet']),
-  'near:mainnet': Object.freeze(['v1.arras-escrow.near', 'v2.arras-escrow.near']),
+  'near:mainnet': Object.freeze(['v1.arras-escrow.near', 'v2.arras-escrow.near', 'v3.arras-escrow.near']),
 });
 /**
- * The registered contracts that run Arras v2 and so accept `dispute_deadline` and `operator_ticket` in the msg.
+ * The registered contracts that run Arras v2 code and so accept `dispute_deadline` and `operator_ticket` in the msg.
  * `v2.arras-escrow.near`: deployed 2026-11-08 from arras ddc5121, keyless (arras docs/MAINNET.md, 8.8).
+ * `v3.arras-escrow.near` (Arras v3): the same wasm, byte for byte, in a new account whose `new` sets the caps of the
+ * owner's decisions 372 and 373, keyless after its deploy (arras 4ff92db, docs/MAINNET.md, 10). The caps are the
+ * contract's: this SDK has none, for v3 or any other escrow.
  */
 export const NEAR_ESCROW_V2_CONTRACTS: Readonly<Record<NearEscrowNetwork, readonly string[]>> = Object.freeze({
   'near:testnet': Object.freeze([]),
-  'near:mainnet': Object.freeze(['v2.arras-escrow.near']),
+  'near:mainnet': Object.freeze(['v2.arras-escrow.near', 'v3.arras-escrow.near']),
 });
 /** NEAR's ACCESS_KEY_NONCE_RANGE_MULTIPLIER: a delegate needs nonce < block height * 10^6. */
 const NONCE_RANGE_MULTIPLIER = 1_000_000n;

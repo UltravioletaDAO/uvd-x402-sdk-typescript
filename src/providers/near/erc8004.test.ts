@@ -694,9 +694,11 @@ describe('the verifier of each Arras escrow (NEAR_ERC8004_ESCROW_VERIFIERS)', ()
       const t = r.NEAR_ERC8004_CONTRACTS[network];
       expect(r.NEAR_ERC8004_ESCROW_VERIFIERS[network][t.escrow]).toBe(t.verifier);
     }
-    // The v2 row (2.116.0): payment-proof.arras-escrow.near, keyless on mainnet since 2026-11-13.
+    // The v2 row (2.116.0): payment-proof.arras-escrow.near, keyless on mainnet since 2026-11-13. The v3 row (2.119.0):
+    // payment-proof-v3.arras-escrow.near, the verifier that reads v3.arras-escrow.near.
     expect(r.NEAR_ERC8004_ESCROW_VERIFIERS).toEqual({
-      'near:mainnet': { 'v1.arras-escrow.near': 'erc8004-verifier.arras-escrow.near', 'v2.arras-escrow.near': 'payment-proof.arras-escrow.near' },
+      'near:mainnet': { 'v1.arras-escrow.near': 'erc8004-verifier.arras-escrow.near', 'v2.arras-escrow.near': 'payment-proof.arras-escrow.near',
+        'v3.arras-escrow.near': 'payment-proof-v3.arras-escrow.near' },
       'near:testnet': { 'arras-v1b-1101.testnet': 'erc8004-verifier.arras-dev.testnet' },
     });
     const rows = r.NEAR_ERC8004_ESCROW_VERIFIERS as Record<string, Record<string, string | null>>;
@@ -720,11 +722,12 @@ describe('the verifier of each Arras escrow (NEAR_ERC8004_ESCROW_VERIFIERS)', ()
     expect(r.nearErc8004Verifier('near:mainnet', 'v1.arras-escrow.near')).toBe('erc8004-verifier.arras-escrow.near');
     expect(r.nearErc8004Verifier('near:testnet', 'arras-v1b-1101.testnet')).toBe('erc8004-verifier.arras-dev.testnet');
     expect(r.nearErc8004Verifier('near:mainnet', 'v2.arras-escrow.near')).toBe('payment-proof.arras-escrow.near');
+    expect(r.nearErc8004Verifier('near:mainnet', 'v3.arras-escrow.near')).toBe('payment-proof-v3.arras-escrow.near');
   });
   it.each([
     ['near:testnet', 'v1.arras-escrow.near'], ['near:testnet', 'v2.arras-escrow.near'], ['near:mainnet', 'arras-v1b-1101.testnet'],
     ['near:mainnet', 'V1.ARRAS-ESCROW.NEAR'], ['near:mainnet', ' v1.arras-escrow.near'], ['near:mainnet', 'v2.arras-escrow.near\n'],
-    ['near:mainnet', 'v3.arras-escrow.near'], ['near:mainnet', 'erc8004-verifier.arras-escrow.near'], ['near:mainnet', 'evil-sink.near'],
+    ['near:mainnet', 'v4.arras-escrow.near'], ['near:testnet', 'v3.arras-escrow.near'], ['near:mainnet', 'erc8004-verifier.arras-escrow.near'], ['near:mainnet', 'evil-sink.near'],
     ['near:mainnet', 'toString'], ['near:mainnet', '__proto__'], ['near:mainnet', 'hasOwnProperty'], ['near:mainnet', ''],
     ['near:mainnet', ['v1.arras-escrow.near']], ['near:mainnet', { toString: () => 'v1.arras-escrow.near' }],
     ['near:mainnet', null], ['near:mainnet', undefined],

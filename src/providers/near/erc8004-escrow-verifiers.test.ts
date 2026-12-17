@@ -87,7 +87,7 @@ describe('with the v2 row filled: one verifier per escrow', () => {
   });
   it('a config that reads an escrow with no verifier, or an unregistered escrow, is refused', () => {
     // 'constructor' is a valid NEAR account and a property every object inherits: only own rows count.
-    for (const escrow of ['arras-v1b-1101.testnet', 'v3.arras-escrow.near', 'evil-sink.near', 'constructor']) {
+    for (const escrow of ['arras-v1b-1101.testnet', 'v4.arras-escrow.near', 'evil-sink.near', 'constructor']) {
       expect(() => r.buildNearErc8004Register(options(config({ ...verifierV1(), escrow })))).toThrow('Config contract binding mismatch');
     }
   });
