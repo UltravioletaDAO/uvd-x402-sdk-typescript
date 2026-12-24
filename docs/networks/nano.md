@@ -14,7 +14,7 @@ node, beside the facilitator networks, which keep going to the facilitator.
 | Asset | native XNO, written `XNO` in an accept |
 | Units | raw: **1 XNO = 10^30 raw** |
 | Addresses | `nano_...` (or the older `xrb_...`), 5-byte Blake2b checksum |
-| Explorer | `https://nanolooker.com` |
+| Explorer | `https://nanexplorer.com/nano` (blocks at `/blocks/<hash>`, accounts at `/accounts/<address>`) |
 | Import | `uvd-x402-sdk/nano` |
 
 The registry entry has `x402.enabled: false`, so the client and the network

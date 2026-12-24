@@ -1185,7 +1185,7 @@ export const SUPPORTED_CHAINS: Record<string, ChainConfig> = {
     displayName: 'Nano',
     networkType: 'nano',
     rpcUrl: 'https://rpc.nano.to',
-    explorerUrl: 'https://nanolooker.com',
+    explorerUrl: 'https://nanexplorer.com/nano',
     nativeCurrency: {
       name: 'Nano',
       symbol: 'XNO',
@@ -1349,7 +1349,7 @@ export function getExplorerTxUrl(chainName: string, txHash: string): string | nu
     case 'xrpl':
       return `${chain.explorerUrl}/transactions/${txHash}`;
     case 'nano':
-      return `${chain.explorerUrl}/block/${txHash}`;
+      return `${chain.explorerUrl}/blocks/${txHash}`;
     default:
       return null;
   }
@@ -1381,7 +1381,7 @@ export function getExplorerAddressUrl(chainName: string, address: string): strin
     case 'xrpl':
       return `${chain.explorerUrl}/accounts/${address}`;
     case 'nano':
-      return `${chain.explorerUrl}/account/${address}`;
+      return `${chain.explorerUrl}/accounts/${address}`;
     default:
       return null;
   }

@@ -66,8 +66,8 @@ describe('nano:mainnet registry', () => {
       expect(chain?.x402.enabled).toBe(false);
     }
     expect(getEnabledChains().some(chain => chain.networkType === 'nano')).toBe(false);
-    expect(getExplorerTxUrl(NANO_NETWORK, HASH)).toBe(`https://nanolooker.com/block/${HASH}`);
-    expect(getExplorerAddressUrl(NANO_NETWORK, GENESIS)).toBe(`https://nanolooker.com/account/${GENESIS}`);
+    expect(getExplorerTxUrl(NANO_NETWORK, HASH)).toBe(`https://nanexplorer.com/nano/blocks/${HASH}`);
+    expect(getExplorerAddressUrl(NANO_NETWORK, GENESIS)).toBe(`https://nanexplorer.com/nano/accounts/${GENESIS}`);
     expect(NANO_RAW_PER_XNO).toBe(10n ** 30n);
     expect(formatNanoRaw(PRICE)).toBe('0.001');
     // No USD rate: a dollar price on Nano is refused, as on XRPL.
