@@ -6099,6 +6099,15 @@ export interface Erc8004ClientOptions extends StackKeyOptions {
 }
 
 /**
+ * What {@link Erc8004Client.appendResponse} answers. The Python SDK's
+ * `append_response` carries the same text with its own method names: change
+ * both or neither.
+ */
+const APPEND_RESPONSE_DEPRECATED =
+  'appendResponse is deprecated and never worked: the facilitator requires a signed response. ' +
+  'Use prepareRelayedResponse and submitRelayedResponse instead.';
+
+/**
  * Client for ERC-8004 Trustless Agents API
  *
  * Provides methods for:
@@ -6835,17 +6844,15 @@ export class Erc8004Client {
    * Ask what the RESPONDER must sign to author a response on-chain.
    *
    * The mirror of {@link prepareRelayedFeedback}, for the other write the
-   * registry accepts from anybody. `appendResponse` is not agent-only — the
-   * registry takes it from any address — so on the plain {@link appendResponse}
-   * route the `responder` recorded on-chain is the FACILITATOR. That does not
-   * destroy anyone's reputation the way a revoke would; it ties the
-   * facilitator's on-chain identity to a third party's content, which is its own
-   * kind of wrong.
+   * registry accepts from anybody. The registry's `appendResponse` is not
+   * agent-only — it takes a response from any address and records the sender as
+   * the `responder`. Here the sender is the responder's own account, and the
+   * facilitator only pays the gas. It replaces {@link appendResponse}, which
+   * never worked.
    *
    * **v4 delegates only.** The v3 delegate accepts exactly two selectors and
    * `appendResponse` is not one of them, so a v3 network answers 400
-   * `relay_response_needs_v4` rather than silently falling back to the route
-   * this replaces.
+   * `relay_response_needs_v4`.
    *
    * `clientAddress` and `feedbackIndex` are inside the signed struct: without
    * them one signature would answer any client's rating, or any rating at that
@@ -6901,83 +6908,47 @@ export class Erc8004Client {
   }
 
   /**
-   * Append a response to existing feedback
+   * Deprecated: sends nothing and always answers `success: false`.
    *
-   * @deprecated On this route the facilitator is the AUTHOR: the registry
-   * records `msg.sender` as the `responder`, and that is the facilitator's
-   * wallet. Where the delegate is **v4**, use {@link prepareRelayedResponse} +
-   * {@link submitRelayedResponse} instead. This route still works and is the
-   * only one available where the delegate is still v3.
+   * @deprecated Never worked. Use {@link prepareRelayedResponse} and
+   * {@link submitRelayedResponse}, where the RESPONDER signs and the
+   * facilitator pays the gas.
    *
-   * **This is NOT agent-only**, despite what this comment claimed until
-   * 2026-08-25. Verified on-chain on 2026-08-18: the registry accepts
-   * `appendResponse` from ANY address. There is no identity-owner check, here or
-   * in the contract.
+   * `POST /feedback/response` requires `clientAddress` (whose feedback is being
+   * answered) and this method has no parameter for it, so the facilitator never
+   * accepted a call.
    *
-   * @param network - Network where feedback was submitted
-   * @param agentId - Agent ID
-   * @param feedbackIndex - Index of feedback to respond to
-   * @param response - Response content
-   * @param responseUri - Optional URI to off-chain response file
-   * @returns Response result
+   * It stays so that existing code keeps importing and calling it: the arguments
+   * are the same, and it reports the failure the way it always did, as a
+   * {@link FeedbackResponse} and not an exception. `error` names the two methods
+   * above, `network` is the caller's, and there is no `status` because no
+   * request was made. Calling it again never helps (`retryable: false`).
    *
-   * @example
-   * ```ts
-   * // Agent responds to feedback
-   * const result = await erc8004.appendResponse(
-   *   'ethereum',
-   *   42,
-   *   1,
-   *   'Thank you for your feedback! We have addressed the issue.',
-   * );
-   * ```
+   * The signed pair is EVM only, on a network whose `FeedbackDelegate` is v4.
+   * Anywhere else, Solana included, call the registry's `appendResponse` from
+   * your own wallet.
+   *
+   * @param network - Copied to the answer
+   * @param _agentId - Ignored
+   * @param _feedbackIndex - Ignored
+   * @param _response - Ignored
+   * @param _options - Ignored
+   * @returns `success: false` with the reason in `error`
    */
   async appendResponse(
     network: Erc8004Network,
-    agentId: AgentId,
-    feedbackIndex: number,
-    response: string,
-    options?: { responseUri?: string; sealHash?: string }
+    _agentId: AgentId,
+    _feedbackIndex: number,
+    _response: string,
+    _options?: { responseUri?: string; sealHash?: string }
   ): Promise<FeedbackResponse> {
-    const url = `${this.baseUrl}/feedback/response`;
-
-    const payload: Record<string, unknown> = {
-      x402Version: 1,
-      network: wireNetwork(network),
-      agentId,
-      feedbackIndex,
-      response,
+    return {
+      success: false,
+      error: APPEND_RESPONSE_DEPRECATED,
+      network,
+      retryable: false,
+      safeToReplay: false,
     };
-    if (options?.responseUri) {
-      payload.responseUri = options.responseUri;
-    }
-    if (options?.sealHash) {
-      payload.sealHash = options.sealHash;
-    }
-
-    try {
-      const { response: fetchResponse, error } = await this.writeJson(url, payload);
-
-      if (error) {
-        return {
-          success: false,
-          error: error.error,
-          network,
-          ...failureFields(error),
-        };
-      }
-
-      return await fetchResponse.json();
-    } catch (error) {
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : 'Unknown error',
-        network,
-        retryable: true,
-        safeToReplay: false,
-        retryAfterSeconds: DEFAULT_RETRY_AFTER_SECONDS,
-      };
-    }
   }
 
   /**

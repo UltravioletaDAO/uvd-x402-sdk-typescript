@@ -1478,11 +1478,10 @@ const result = await erc8004.submitFeedback({
     proof: settleResponse.proofOfPayment,
   },
 });
-
-// Respond to feedback (agents only)
-// sealHash is required for Solana, optional for EVM
-await erc8004.appendResponse('ethereum', 42, 1, 'Thank you for your feedback!');
 ```
+
+To respond to feedback, see
+[Responses the chain attributes to the responder](#responses-the-chain-attributes-to-the-responder).
 
 ### Ratings the chain attributes to the rater
 
@@ -1565,6 +1564,90 @@ chain that supports EIP-7702 -- the payment stays where it was made.
 there, and `prepare` answers 400.
 
 Requires facilitator v1.93.0+ for the mainnets (2.38.0+ for arc); base-sepolia since v1.74.0.
+
+### Responses the chain attributes to the responder
+
+A response to feedback goes through the same rail: the responder signs, the
+facilitator pays the gas, and the registry records the responder.
+
+```typescript
+import type { TypedDataDefinition } from 'viem';
+import { Erc8004Client } from 'uvd-x402-sdk/backend';
+import { reputationChain } from 'uvd-x402-sdk/reputation';
+
+const erc8004 = new Erc8004Client();
+const chain = reputationChain('base')!; // the chain id and the delegate this SDK knows
+
+const response = {
+  x402Version: 1 as const,
+  network: 'base' as const,
+  agentId: 18896,
+  responder: account.address,  // who the chain will record as the author
+  clientAddress: raterAddress, // whose feedback is being answered
+  feedbackIndex: 1,
+  responseUri: 'ipfs://QmResponse',
+};
+
+const prep = await erc8004.prepareRelayedResponse(response);
+if (!prep.success) throw new Error(prep.error); // e.g. 400 relay_response_needs_v4
+
+// Read it before signing it: a wrong facilitator could send a token Permit, or
+// somebody else's response. Integers come as strings and addresses checksummed,
+// so account.address and raterAddress have to be checksummed.
+const typedData = prep.typedData as unknown as TypedDataDefinition;
+const message = typedData.message as Record<string, unknown>;
+const asked = {
+  registry: chain.reputationRegistry,
+  agentId: String(response.agentId),
+  clientAddress: response.clientAddress,
+  feedbackIndex: String(response.feedbackIndex),
+  responseURI: response.responseUri,
+  responseHash: '0x' + '00'.repeat(32), // no responseHash was asked for
+};
+if (
+  typedData.primaryType !== 'RelayedAppendResponse' ||
+  typedData.domain?.chainId !== chain.chainId ||
+  typedData.domain.verifyingContract !== response.responder ||
+  Object.entries(asked).some(([field, value]) => message[field] !== value) ||
+  !(Number(message.deadline) <= Date.now() / 1000 + 3600)
+) {
+  throw new Error('the facilitator asks to sign something else');
+}
+const signature = await account.signTypedData(typedData);
+
+// Only while the responder's account is not delegated yet. It hands the account's
+// code to the delegate: sign the chain and the address this SDK knows, never
+// prep.chainId and prep.delegate.
+const authorization = prep.delegated
+  ? undefined
+  : {
+      chainId: chain.chainId,
+      address: chain.delegate,
+      nonce: prep.accountNonce!,
+      ...(await signAuthorization(chain.chainId, chain.delegate, prep.accountNonce!)),
+    };
+
+const result = await erc8004.submitRelayedResponse({
+  ...response, // the same parameters that went to prepare
+  deadline: prep.deadline!,
+  nonce: prep.nonce!,
+  signature,
+  authorization,
+});
+```
+
+The example takes `delegated` and `accountNonce` from the facilitator. A program
+that signs on its own should read the account's code and nonce from its own RPC
+first.
+
+It needs an EVM network whose `FeedbackDelegate` is v4; one still on v3 answers
+`400 relay_response_needs_v4`. Anywhere else, Solana included, call the
+registry's `appendResponse` from your own wallet.
+
+`appendResponse()` is deprecated since 2.74.0 and never worked: the facilitator
+requires `clientAddress` and the method has no parameter for it. Since 2.118.3 it
+sends nothing. It still returns a `FeedbackResponse` with `success: false`, with
+an `error` that names the two methods above and no `status`.
 
 ### The same thing on Solana, without a delegate
 

@@ -54,7 +54,6 @@ const reads = [
 const writes = [
   { name: 'submitFeedback', path: '/feedback', payload: { feedback }, call: (n: Erc8004Network) => client.submitFeedback({ ...request(n), feedback }) },
   { name: 'revokeFeedback', path: '/feedback/revoke', payload: { agentId: 42, feedbackIndex: 1 }, call: (n: Erc8004Network) => client.revokeFeedback(n, 42, 1) },
-  { name: 'appendResponse', path: '/feedback/response', payload: { agentId: 42, feedbackIndex: 1, response: 'Thanks' }, call: (n: Erc8004Network) => client.appendResponse(n, 42, 1, 'Thanks') },
   { name: 'prepareRelayedFeedback', path: '/feedback/evm/prepare', payload: { feedback }, call: (n: Erc8004Network) => client.prepareRelayedFeedback({ ...request(n), feedback }) },
   { name: 'submitRelayedFeedback', path: '/feedback/evm/submit', payload: { feedback, ...signature }, call: (n: Erc8004Network) => client.submitRelayedFeedback({ ...request(n), feedback, ...signature }) },
   { name: 'prepareRelayedResponse', path: '/feedback/response/evm/prepare', payload: response, call: (n: Erc8004Network) => client.prepareRelayedResponse({ ...request(n), ...response }) },
