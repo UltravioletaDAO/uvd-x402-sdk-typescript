@@ -128,7 +128,7 @@ async function pay(client: FacilitatorClient, calls: Call[]) {
 
 type Routes<C> = Array<[string, (c: C) => Promise<unknown>]>;
 
-/** Every facilitator route of Erc8004Client that writes. */
+/** Every facilitator route of Erc8004Client that writes (`appendResponse` sends nothing: append-response.test.ts). */
 const WRITES: Routes<Erc8004Client> = [
   ['submitFeedback', (c) => c.submitFeedback({ x402Version: 1, network: 'base', feedback: { agentId: 1, value: 1 } } as never)],
   ['submitRelayedFeedback', (c) => c.submitRelayedFeedback({ network: 'base' } as never)],
@@ -136,7 +136,6 @@ const WRITES: Routes<Erc8004Client> = [
   ['revokeFeedback', (c) => c.revokeFeedback('base', 1, 1)],
   ['prepareRelayedResponse', (c) => c.prepareRelayedResponse({ network: 'base' } as never)],
   ['submitRelayedResponse', (c) => c.submitRelayedResponse({ network: 'base' } as never)],
-  ['appendResponse', (c) => c.appendResponse('base', 1, 1, 'ok')],
   ['registerAgent', (c) => c.registerAgent({ x402Version: 1, network: 'base', agentUri: 'https://agent.example' } as never)],
   ['registerAgentAsync', (c) => c.registerAgentAsync({ x402Version: 1, network: 'base', agentUri: 'https://agent.example' } as never)],
 ];
@@ -590,7 +589,7 @@ describe('every client of the facilitator carries the key', () => {
   });
 });
 
-/** Every call of every facilitator client, once: 52 requests. */
+/** Every call of every facilitator client, once: 51 requests. */
 async function everyCall(key: { stackKey?: string }, calls: Call[]) {
   await pay(new FacilitatorClient({ retries: 0, ...key }), calls);
   await callEach(new FacilitatorClient({ retries: 0, ...key }), FACILITATOR_OTHERS, calls);
@@ -604,7 +603,7 @@ describe('the key never follows a redirect', () => {
   it('every request that carries the key goes out with redirect: manual; without a key, nothing changes', async () => {
     const keyed = stubFetch();
     await everyCall({ stackKey: KEY }, keyed);
-    expect(keyed).toHaveLength(52);
+    expect(keyed).toHaveLength(51);
     for (const call of keyed) expect([call.url, sent(call), call.redirect]).toEqual([call.url, KEY, 'manual']);
 
     const plain = stubFetch();

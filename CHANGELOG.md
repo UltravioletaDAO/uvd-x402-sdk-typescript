@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [2.118.3] - 2026-12-24
+
+### Deprecated
+
+- `Erc8004Client.appendResponse`, which never worked, no longer sends a request. `POST /feedback/response` requires `clientAddress`, the method has no parameter for it, and the facilitator answered `400` to its body. It now answers at once, without network, `success: false` with `error` = `"appendResponse is deprecated and never worked: the facilitator requires a signed response. Use prepareRelayedResponse and submitRelayedResponse instead."`, the caller's `network`, `retryable: false` and `safeToReplay: false`. The arguments did not change and it still does not throw. What a caller can notice: `error` no longer starts with `Facilitator error: 400`, and there is no `status`, because nothing was sent. Same semantics and same text as `append_response` in the Python SDK, with its method names.
+
+### Docs
+
+- The README responds to feedback with `prepareRelayedResponse` + `submitRelayedResponse`, where the responder signs.
+
 ## [2.118.2] - 2026-12-14
 
 ### Fixed
