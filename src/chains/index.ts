@@ -1184,7 +1184,7 @@ export const SUPPORTED_CHAINS: Record<string, ChainConfig> = {
     name: 'nano:mainnet',
     displayName: 'Nano',
     networkType: 'nano',
-    rpcUrl: 'https://rpc.nano.to',
+    rpcUrl: 'https://rainstorm.city/api',
     explorerUrl: 'https://nanexplorer.com/nano',
     nativeCurrency: {
       name: 'Nano',
