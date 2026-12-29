@@ -365,14 +365,20 @@ const PAYMENT_CODE_FIELDS = ['error', 'errorReason', 'error_reason', 'invalidRea
 const SETTLEMENT_DIAGNOSTIC_CODES = new Set([
   ...WRITER_LEASE_REASONS, AUTHORIZATION_IN_FLIGHT, 'idempotency_key_conflict',
   'invalid_address', 'invalid_request_body', 'invalid_signature', 'invalid_exact_evm_payload_signature',
-  'contract_call_failed',
+  'contract_call_failed', 'receipt_other',
   'settlement_in_progress', 'idempotency_store_unavailable', 'receipt_store_unavailable',
   'upstream_rpc_unavailable', 'upstream_nonce_or_mempool', 'upstream_rate_limited', 'facilitator_signer_unfunded',
 ]);
 
+export function stripSettlementReference(value: string): string {
+  const trimmed = value.trimEnd();
+  const reference = /\(ref: [0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\)$/i.exec(trimmed);
+  return reference ? trimmed.slice(0, reference.index).trimEnd() : value;
+}
+
 function codeToken(value: unknown): string {
   return typeof value === 'string'
-    ? value.trim().replace(/\s*\(ref: [0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\)$/i, '').trim().toLowerCase()
+    ? stripSettlementReference(value).trim().toLowerCase()
     : '';
 }
 
@@ -384,10 +390,12 @@ export function isPaymentReconciliationCode(value: unknown): value is string {
 /** Read a top-level settlement diagnostic for errorReason, independent of errorCode's payment policy. */
 export function settlementErrorReason(body: unknown): string | undefined {
   if (!body || typeof body !== 'object') return undefined;
+  const submission = reconciliationCodeIn(body);
+  if (submission !== undefined) return submission;
   const source = body as Record<string, unknown>;
   for (const field of ['errorReason', 'error_reason', 'invalidReason', 'error']) {
     const value = stringField(source, field);
-    if (SETTLEMENT_DIAGNOSTIC_CODES.has(codeToken(value)) || isPaymentReconciliationCode(value)) return value;
+    if (SETTLEMENT_DIAGNOSTIC_CODES.has(codeToken(value))) return value;
   }
   return undefined;
 }

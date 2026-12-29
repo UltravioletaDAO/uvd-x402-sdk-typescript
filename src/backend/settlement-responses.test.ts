@@ -162,8 +162,7 @@ describe('settlement diagnostics', () => {
   it.each([200, 400, 429, 503].flatMap(status => FIELDS.map(field => [status, field] as const)))(
     'retains the wire diagnostic on HTTP %i with %s',
     async (status, field) => {
-      for (const suffix of ['', REF]) {
-        const raw = 'invalid_address' + suffix;
+      for (const raw of ['invalid_address', 'invalid_address' + REF, 'receipt_other', ' RECEIPT_OTHER' + REF + ' ']) {
         const { decision, result } = await observe(status, {
           success: false, [field]: raw, ...(status === 503 ? { reason: 'holder_unknown' } : {}),
         });
@@ -172,6 +171,43 @@ describe('settlement diagnostics', () => {
       }
     },
   );
+
+  it.each([200, 429].flatMap(status => FIELDS.map(field => [status, field] as const)))(
+    'prefers submission to a refusal on HTTP %i with %s',
+    async (status, field) => {
+      const other = field === 'errorReason' ? 'error_reason' : 'errorReason';
+      for (const raw of ['transaction_already_submitted', ' TRANSACTION.ALREADY.SUBMITTED' + REF + ' ']) {
+        const { decision, result } = await observe(status, {
+          success: false, [other]: 'invalid_address', [field]: raw,
+        });
+        expect(result).toMatchObject({ errorCode: raw, errorReason: raw });
+        expect(decision).toEqual(OUTCOMES.A);
+      }
+    },
+  );
+
+  it('retains the diagnostic of a pending reply without a success field', async () => {
+    const { decision, result } = await observe(202, { invalidReason: 'settlement_in_progress' + REF });
+    expect(result.errorReason).toBe('settlement_in_progress' + REF);
+    expect(decision).toEqual(OUTCOMES.A);
+  });
+
+  it('reads an aliased diagnostic only when settlement is unsuccessful', async () => {
+    stubFacilitator(200, { success: true, transaction: TX, invalidReason: 'receipt_other' + REF }, 'settle');
+    const client = new FacilitatorClient({ baseUrl: FACILITATOR });
+    const result = await client.settle(HEADER, REQUIREMENTS);
+    expect(result).toMatchObject({ success: true, transactionHash: TX });
+    expect(result.errorReason).toBeUndefined();
+  });
+
+  it.each([200, 429])('prefers the policy submission signal from a nested code on HTTP %i', async status => {
+    const raw = 'forward_unconfirmed' + REF;
+    const { decision, result } = await observe(status, {
+      success: false, errorReason: 'invalid_address', detail: [{ reason: raw }],
+    });
+    expect(result).toMatchObject({ errorCode: raw, errorReason: raw });
+    expect(decision).toEqual(OUTCOMES.A);
+  });
 
   it.each([
     [400, 'contract_call_failed', OUTCOMES.A],
@@ -247,6 +283,34 @@ describe('payment response fields', () => {
       expect(propagated.receipt).toMatchObject({ status: 'rejected' });
       expect(propagated.errorReason).toBe(bound ? raw : undefined);
     }
+  });
+
+  it.each(['errorReason', 'error_reason'] as const)('redacts the reference in a replayed rejection with %s', async field => {
+    const receipt = { ...vectors.cases[0].receipt, status: 'rejected', settlement: null };
+    const { decision, response, answer } = await observe(200, {
+      success: false, [field]: 'invalid_address' + REF, error: 'authorization_in_flight' + REF, receipt,
+    }, { 'Idempotent-Replayed': 'true' });
+    expect(decision).toEqual(OUTCOMES.A);
+    const propagated = JSON.parse(Buffer.from(response.headers.get('Payment-Response') ?? '', 'base64').toString());
+    expect(propagated.errorReason).toBe('invalid_address');
+    expect(JSON.stringify(answer) + JSON.stringify(propagated)).not.toContain(REF.trim());
+  });
+
+  it.each(['diagnosticCode', 'refusalReason'] as const)('keeps a replayed receipt with %s under its original binding', async field => {
+    const context = purchaseContextHeader({
+      ...createPurchaseContext(), method: 'GET', url: RESOURCE, bodySha256: vectors.cases[0].receipt.request.bodySha256!,
+    });
+    const receipt = { ...vectors.cases[0].receipt, status: 'rejected', settlement: null, [field]: 'invalid_address' + REF };
+    const facilitatorHeaders = { 'Idempotent-Replayed': 'true' };
+    const unbound = await observe(200, { success: false, receipt }, facilitatorHeaders);
+    expect(unbound.decision).toEqual(OUTCOMES.A);
+    expect(unbound.response.headers.has('Payment-Response')).toBe(false);
+    expect(JSON.stringify(unbound.answer)).not.toContain(REF.trim());
+
+    const bound = await observe(200, { success: false, receipt }, facilitatorHeaders, { 'X-UVD-Purchase': context });
+    expect(bound.decision).toEqual(OUTCOMES.A);
+    const header = Buffer.from(bound.response.headers.get('Payment-Response') ?? '', 'base64').toString();
+    expect(JSON.parse(header).receipt).toEqual(receipt);
   });
 
   it.each([' TRANSACTION_ALREADY_SUBMITTED ', 'TransactionAlreadySubmitted', 'transaction-already-submitted'])('reads %j', async code => {
@@ -536,7 +600,7 @@ describe('payment response fields', () => {
     const direct = await client.settle(HEADER, REQUIREMENTS);
     const combined = await client.verifyAndSettle(HEADER, REQUIREMENTS);
     for (const result of [direct, combined]) {
-      expect(result).toMatchObject({ errorCode: raw, retryable: false, safeToReplay: false });
+      expect(result).toMatchObject({ errorCode: 'transaction_already_submitted', retryable: false, safeToReplay: false });
       expect(result).not.toHaveProperty('paymentId');
       expect(result.transactionHash).toBeUndefined();
       expect(result.retryAfterSeconds).toBeUndefined();
@@ -547,7 +611,69 @@ describe('payment response fields', () => {
     expect(response.headers.has('Retry-After')).toBe(false);
     const answer = (await response.text()) + Buffer.from(response.headers.get('Payment-Response') ?? '', 'base64').toString();
     expect(answer).not.toMatch(/settlement-id|proofOfPayment|transactionHash/);
+    expect(answer).not.toContain(REF.trim());
   });
+
+  it.each([200, 429].flatMap(status => ['transaction_already_submitted', 'broadcast_uncertain'].map(code => [status, code] as const)))(
+    'keeps a replayed %i %s reference under the original purchase',
+    async (status, code) => {
+      const context = purchaseContextHeader({
+        ...createPurchaseContext(), method: 'GET', url: RESOURCE, bodySha256: vectors.cases[0].receipt.request.bodySha256!,
+      });
+      const raw = code + REF + '  ';
+      const receipt = { ...vectors.cases[0].receipt, status: 'pending', settlement: null };
+      for (const bound of [false, true]) {
+        const { decision, result, response, answer } = await observe(status, {
+          success: false, invalidReason: raw, receipt,
+        }, { 'Idempotent-Replayed': 'true' }, bound ? { 'X-UVD-Purchase': context } : {});
+        expect(decision).toEqual(OUTCOMES.A);
+        expect(answer.reason).toBe(bound ? raw : code);
+        const header = Buffer.from(response.headers.get('Payment-Response') ?? '', 'base64').toString();
+        if (bound) {
+          expect(result).toMatchObject({ errorCode: raw, errorReason: raw, retryable: false, safeToReplay: false });
+          expect(JSON.parse(header)).toMatchObject({ errorReason: raw });
+        } else {
+          expect(JSON.stringify(answer) + header).not.toContain(REF.trim());
+        }
+      }
+    },
+  );
+
+  it.each(['authorize', 'releaseViaFacilitator', 'refundViaFacilitator'] as const)(
+    'reads escrow diagnostics for %s without changing the request amount',
+    async operation => {
+      const client = new AdvancedEscrowClient({ getAddress: async () => PAYER, signTypedData: async () => '0xdead' }, {
+        chainId: 8453, facilitatorUrl: FACILITATOR,
+      });
+      const payment = client.buildPaymentInfo(PAY_TO, '10000', 'micro');
+      const raw = 'receipt_other' + REF;
+      const submitted = 'transaction_already_submitted' + REF;
+      for (const [status, body, diagnostic] of [
+        [200, { invalidReason: raw }, raw],
+        [400, { error_reason: raw }, raw],
+        [200, { errorReason: 'invalid_address', invalidReason: submitted }, submitted],
+        [429, { errorReason: 'invalid_address', invalidReason: submitted }, submitted],
+        [200, { errorReason: 'invalid_address', detail: [{ reason: submitted }] }, submitted],
+        [200, { errorReason: 'future_token' }, 'future_token'],
+      ] as const) {
+        const request = stubFacilitator(status, { success: false, ...body }, 'settle');
+        const result = operation === 'authorize' ? await client.authorize(payment) : await client[operation](payment, '1234');
+        expect(result).toMatchObject({ success: false, error: diagnostic });
+        expect(request).toHaveBeenCalledTimes(1);
+        const [url, init] = request.mock.calls[0];
+        expect(url).toBe(FACILITATOR + '/settle');
+        expect(init.method).toBe('POST');
+        const sent = JSON.parse(String(init.body));
+        expect(sent.payload.paymentInfo.maxAmount).toBe('10000');
+        if (operation === 'authorize') {
+          expect(sent.payload.authorization.value).toBe('10000');
+          expect(sent.paymentRequirements.maxAmountRequired).toBe('10000');
+        } else {
+          expect(sent.payload.amount).toBe('1234');
+        }
+      }
+    },
+  );
 
   it.each(['releaseViaFacilitator', 'refundViaFacilitator'] as const)('reads %s payment evidence', async operation => {
     const raw = 'broadcast_uncertain' + REF;

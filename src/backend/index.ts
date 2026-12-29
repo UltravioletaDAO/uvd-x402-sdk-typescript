@@ -114,6 +114,7 @@ import {
   readFacilitatorError,
   readSettlementErrorReason,
   settlementErrorReason,
+  stripSettlementReference,
 } from './facilitator-error';
 import type { FacilitatorErrorInfo, FacilitatorFailureFields } from './facilitator-error';
 import { bindStackKey, stackKeyFetch, stackKeyFetcher } from './stack-key';
@@ -1126,10 +1127,24 @@ function withSettlementDiagnostic(result: SettleResponse, errorReason: string | 
 function refuseUnboundReplay(result: SettleResponse): SettleResponse {
   result = replayWithoutDiagnostic.get(result) ?? result;
   if (!result.replayed) return result;
+  if (typeof result.errorReason === 'string') {
+    result = { ...result, errorReason: stripSettlementReference(result.errorReason) };
+  }
   const reconcile = requiresPaymentReconciliation(result, result.transactionHash);
   const pending = result.receipt?.status === 'pending' || result.receipt?.status === 'unknown'
     || result.errorCode === 'settlement_in_progress' || reconcile;
-  if (!result.success && !pending && result.status === undefined) return result;
+  const receipt = result.receipt;
+  if ([receipt?.diagnosticCode, receipt?.refusalReason].some(code =>
+    typeof code === 'string' && stripSettlementReference(code) !== code
+  )) {
+    // Preserve the signed receipt intact for its original purchase.
+    result = { ...result, receipt: null };
+  }
+  if (!result.success && !pending && result.status === undefined) {
+    const { errorCode, ...failure } = result;
+    // Removing a reference must not turn an opaque diagnostic into a policy code.
+    return errorCode !== undefined && errorCode !== stripSettlementReference(errorCode) ? failure : result;
+  }
   const {
     transactionHash: _tx, proofOfPayment: _proof, paymentId: _id, transaction: _t,
     reason: _reason, retryAfterSeconds, ...rest
@@ -1139,7 +1154,9 @@ function refuseUnboundReplay(result: SettleResponse): SettleResponse {
       errorCode: AUTHORIZATION_ALREADY_SETTLED, retryable: false, safeToReplay: false };
   }
   if (reconcile) {
-    const errorCode = isPaymentReconciliationCode(result.errorCode) ? result.errorCode : SETTLEMENT_UNCONFIRMED;
+    const errorCode = isPaymentReconciliationCode(result.errorCode)
+      ? stripSettlementReference(result.errorCode)
+      : SETTLEMENT_UNCONFIRMED;
     return { ...rest, receipt: null, error: 'Payment status is unconfirmed', errorCode, retryable: false, safeToReplay: false };
   }
   if (result.status !== undefined) {
@@ -1446,7 +1463,7 @@ export class FacilitatorClient {
 
       const result = await response.json();
       decoded = result;
-      if (result.success === false) diagnostic = settlementErrorReason(result);
+      if (result.success !== true) diagnostic = settlementErrorReason(result);
       // Read all three spellings. The facilitator's canonical name for this
       // field is `transaction`, and this client used to read only the two
       // camel/snake variants — so it silently returned `undefined` for the
@@ -8322,7 +8339,7 @@ export class AdvancedEscrowClient {
         const evidence = paymentReconciliationFields(result, 'settle');
         return {
           success: false,
-          error: evidence?.errorCode ?? result.errorReason,
+          error: evidence?.errorCode ?? settlementErrorReason(result) ?? result.errorReason,
           ...(evidence?.transaction !== undefined ? { transactionHash: evidence.transaction } : {}),
         };
       } catch (fetchErr: any) {
@@ -8573,7 +8590,9 @@ export class AdvancedEscrowClient {
           { timeoutMs: this.timeout, retries: this.retries, fetchImpl: stackKeyFetcher(this) },
         );
         if (error) {
-          return { success: false, error: error.error, ...failureFields(error) };
+          return {
+            success: false, error: readSettlementErrorReason(error.body) ?? error.error, ...failureFields(error),
+          };
         }
         const result = await response.json();
 
@@ -8593,6 +8612,7 @@ export class AdvancedEscrowClient {
           ...evidence,
           success: false,
           error:
+            settlementErrorReason(result) ||
             result.errorReason ||
             result.error ||
             evidence?.errorCode ||
@@ -8735,7 +8755,9 @@ export class AdvancedEscrowClient {
           { timeoutMs: this.timeout, retries: this.retries, fetchImpl: stackKeyFetcher(this) },
         );
         if (error) {
-          return { success: false, error: error.error, ...failureFields(error) };
+          return {
+            success: false, error: readSettlementErrorReason(error.body) ?? error.error, ...failureFields(error),
+          };
         }
         const result = await response.json();
 
@@ -8750,6 +8772,7 @@ export class AdvancedEscrowClient {
           ...evidence,
           success: false,
           error:
+            settlementErrorReason(result) ||
             result.errorReason ||
             result.error ||
             evidence?.errorCode ||
