@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AdvancedEscrowClient, createFetchPaywall, createPaymentMiddleware, facilitatorFetch, FacilitatorClient } from './index';
-import type { PaymentRequirements, SettleResponse } from './index';
+import type { PaymentRequirements, ProofOfPayment, SettleResponse } from './index';
+import { createPurchaseContext, purchaseContextHeader } from '../receipts';
 import type { X402Header } from '../types';
 import vectors from '../fixtures/facilitator-receipts-v1.json';
 
@@ -11,6 +12,10 @@ const PAY_TO = '0x' + '22'.repeat(20);
 const FACILITATOR = 'https://facilitator.test';
 const RESOURCE = 'https://shop.example/item';
 const ASSET = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913';
+const PROOF: ProofOfPayment = {
+  transactionHash: TX, blockNumber: 100, network: 'base', payer: PAYER, payee: PAY_TO,
+  amount: '10000', token: ASSET, timestamp: 1780000000, paymentHash: '0x' + '34'.repeat(32),
+};
 const HEADER: X402Header = {
   x402Version: 1, scheme: 'exact', network: 'base',
   payload: {
@@ -83,11 +88,16 @@ function stubFacilitator(status: number, body: Record<string, unknown>, operatio
   return request;
 }
 
-async function observe(status: number, body: Record<string, unknown>) {
-  const request = stubFacilitator(status, body, 'settle');
+async function observe(
+  status: number,
+  body: Record<string, unknown>,
+  facilitatorHeaders: Record<string, string> = {},
+  purchaseHeaders: Record<string, string> = {},
+) {
+  const request = stubFacilitator(status, body, 'settle', facilitatorHeaders);
   const settle = vi.spyOn(FacilitatorClient.prototype, 'settle');
   try {
-    const response = await paywall(new Request(RESOURCE, { headers: { 'X-PAYMENT': PAYMENT } }));
+    const response = await paywall(new Request(RESOURCE, { headers: { 'X-PAYMENT': PAYMENT, ...purchaseHeaders } }));
     const result: SettleResponse = await settle.mock.results[0].value;
     const posts = request.mock.calls.filter(([url, init]) => url.endsWith('/settle') && init.method === 'POST').length;
     const answer = await response.json();
@@ -96,7 +106,7 @@ async function observe(status: number, body: Record<string, unknown>) {
     const verdict = response.status === 402 ? 'rejected' : response.status === 503 ? 'transient' : 'unconfirmed';
     const decision = [verdict, response.status === 402, result.retryable === true, result.safeToReplay === true,
       answer.retryable === true, response.headers.has('Retry-After'), posts] as const;
-    return { decision, result, response, answer };
+    return { decision, result, response, answer, request };
   } finally {
     settle.mockRestore();
   }
@@ -266,14 +276,137 @@ describe('payment response fields', () => {
     expect(JSON.stringify(alias.answer)).not.toContain('example@example.test');
   });
 
-  it.each(['confirmed', 'pending'])('reads the settlement evidence of a %s receipt', async status => {
+  it.each(['confirmed', 'pending', 'unknown'])('reads the settlement evidence of a %s receipt', async status => {
     const receipt = {
       ...vectors.cases[0].receipt, operation: 'settle', status,
       settlement: { id: TX, idType: 'evm-transaction-hash' },
     };
     const { decision, result } = await observe(503, { reason: 'holder_unknown', receipt });
-    expect(decision).toEqual(status === 'confirmed' ? OUTCOMES.A : OUTCOMES.D);
+    expect(decision).toEqual(OUTCOMES.A);
     expect(result.receipt).toMatchObject({ status });
+  });
+
+  it.each([
+    { proofOfPayment: PROOF },
+    { proofOfPayment: null, proof_of_payment: { ...PROOF, transactionHash: ' 0XAB ' } },
+    { proofOfPayment: { ...PROOF, transactionHash: 'nonEvmTransactionId' } },
+  ])('vetoes settlement retries with a payment proof %j', async fields => {
+    for (const status of [200, 429, 503]) {
+      const { decision, result, answer } = await observe(status, { success: false, reason: 'holder_unknown', ...fields });
+      expect(decision).toEqual(OUTCOMES.A);
+      expect(result).toMatchObject({ errorCode: 'settlement_unconfirmed', retryable: false, safeToReplay: false });
+      expect(answer).not.toHaveProperty('transaction');
+    }
+  });
+
+  it.each([null, PROOF.transactionHash, { ...PROOF, transactionHash: null }, { ...PROOF, transactionHash: 42 },
+    { ...PROOF, transactionHash: '' }, { ...PROOF, transactionHash: '　' },
+  ])('keeps the transport decision without a usable payment proof %j', async value => {
+    const { decision } = await observe(429, { proofOfPayment: value, proof_of_payment: value });
+    expect(decision).toEqual(OUTCOMES.D);
+  });
+
+  it.each([undefined, null, 42, '', '　'])('keeps the transport decision for a pending receipt with ID %j', async id => {
+    const receipt = {
+      ...vectors.cases[0].receipt, operation: 'settle', status: 'pending',
+      settlement: id === undefined ? null : { id, idType: 'evm-transaction-hash' },
+    };
+    const { decision } = await observe(503, { reason: 'holder_unknown', receipt });
+    expect(decision).toEqual(OUTCOMES.D);
+  });
+
+  it.each([{ operation: 'verify' }, { requestHash: 'invalid' }])(
+    'keeps the transport decision for a receipt with %j', async fields => {
+      const receipt = {
+        ...vectors.cases[0].receipt, operation: 'settle', status: 'pending',
+        settlement: { id: TX, idType: 'evm-transaction-hash' }, ...fields,
+      };
+      const { decision } = await observe(429, { receipt });
+      expect(decision).toEqual(OUTCOMES.D);
+    },
+  );
+
+  it('keeps the verification policy for settlement evidence', async () => {
+    const receipt = {
+      ...vectors.cases[0].receipt, operation: 'settle', status: 'pending',
+      settlement: { id: TX, idType: 'evm-transaction-hash' },
+    };
+    const fetchImpl = vi.fn(async () => Response.json({ receipt, proofOfPayment: PROOF }, { status: 429 }));
+    const { error } = await facilitatorFetch(`${FACILITATOR}/verify`, { method: 'POST' }, {
+      timeoutMs: 500, fetchImpl, sleepImpl: async () => {},
+    });
+    expect(error).toMatchObject({ retryable: true, safeToReplay: true });
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+  });
+
+  it('keeps the facilitator retry veto when a pending receipt has no transaction', async () => {
+    const receipt = { ...vectors.cases[0].receipt, status: 'pending', settlement: null };
+    const { decision } = await observe(429, { receipt, retryable: false });
+    expect(decision).toEqual(OUTCOMES.A);
+  });
+
+  it.each([false, true])('returns a failed replay to the purchase binding: %s', async bound => {
+    const context = purchaseContextHeader({
+      ...createPurchaseContext(), method: 'GET', url: RESOURCE, bodySha256: vectors.cases[0].receipt.request.bodySha256!,
+    });
+    const receipt = {
+      ...vectors.cases[0].receipt, status: 'unknown',
+      settlement: { id: TX, idType: 'evm-transaction-hash' },
+    };
+    const { decision, response, answer, request } = await observe(503, {
+      transactionHash: TX, paymentId: 'payment-identifier', receipt,
+      reason: 'holder_unknown', proofOfPayment: PROOF, diagnostic: { agent_id: 42, email: 'buyer@example.test' },
+    }, { 'Idempotent-Replayed': ' TrUe ' }, bound ? { 'X-UVD-Purchase': context } : {});
+    expect(decision).toEqual(OUTCOMES.A);
+    const propagated = Buffer.from(response.headers.get('Payment-Response') ?? '', 'base64').toString();
+    const [, settle] = request.mock.calls;
+    const headers = new Headers(settle[1].headers);
+    expect(headers.get('X-UVD-Purchase')).toBe(bound ? context : null);
+    if (bound) {
+      expect(answer).toMatchObject({ transaction: TX, paymentId: 'payment-identifier', retryable: false });
+      expect(JSON.parse(propagated)).toMatchObject({ replayed: true, receipt: { settlement: { id: TX } } });
+      expect(propagated).not.toContain(headers.get('Idempotency-Key'));
+    } else {
+      expect(answer).not.toHaveProperty('transaction');
+      expect(answer).not.toHaveProperty('paymentId');
+      const reply = JSON.stringify(answer) + propagated;
+      for (const privateValue of [TX, 'payment-identifier', PAYER, 'agent_id', 'buyer@example.test']) {
+        expect(reply).not.toContain(privateValue);
+      }
+    }
+  });
+
+  it('keeps the failed replay verdict when a pending receipt carries no transaction', async () => {
+    const receipt = { ...vectors.cases[0].receipt, status: 'pending', settlement: null };
+    const { decision, answer, response } = await observe(400, {
+      receipt, error: 'settlement_in_progress', paymentId: 'private-payment',
+    }, { 'Idempotent-Replayed': 'true' });
+    expect(decision).toEqual(OUTCOMES.A);
+    expect(response.headers.has('Payment-Response')).toBe(false);
+    expect(JSON.stringify(answer)).not.toContain('private-payment');
+  });
+
+  it.each([400, 409])('keeps the diagnostics private for a failed replay with HTTP %i', async status => {
+    const diagnostic = 'Use buyer@example.test to review transaction ' + TX;
+    const { answer, decision } = await observe(status, { error: diagnostic }, { 'Idempotent-Replayed': 'true' });
+    expect(decision).toEqual(OUTCOMES.A);
+    expect(JSON.stringify(answer)).not.toMatch(/buyer@example\.test|Use buyer/);
+    expect(JSON.stringify(answer)).not.toContain(TX);
+  });
+
+  it('preserves the failed replay verdict for an in-flight authorization without a transaction', async () => {
+    const { answer, response, decision } = await observe(409, { error: 'authorization_in_flight' },
+      { 'Idempotent-Replayed': 'true' });
+    expect(decision).toEqual(OUTCOMES.C);
+    expect(response.status).toBe(503);
+    expect(answer).toMatchObject({ reason: 'authorization_in_flight', retryable: true, safeToReplay: false });
+  });
+
+  it('preserves the idempotency conflict in a failed replay', async () => {
+    const { answer, decision } = await observe(409, { error: 'idempotency_key_conflict' },
+      { 'Idempotent-Replayed': 'true' });
+    expect(decision).toEqual(OUTCOMES.A);
+    expect(answer).toMatchObject({ reason: 'idempotency_key_conflict', retryable: false, safeToReplay: false });
   });
 
   it.each(['verify', 'settle'] as const)('reads %s evidence alongside an unreadable receipt', async operation => {
@@ -323,6 +456,12 @@ describe('payment response fields', () => {
         success: false, errorCode: raw, retryable: false, safeToReplay: false,
       });
       expect(request).toHaveBeenCalledTimes(1);
+
+      const proofRequest = stubFacilitator(status, { success: false, proofOfPayment: PROOF, reason: 'holder_unknown' }, 'settle');
+      expect(await client[operation](payment)).toMatchObject({
+        success: false, errorCode: 'settlement_unconfirmed', retryable: false, safeToReplay: false,
+      });
+      expect(proofRequest).toHaveBeenCalledTimes(1);
     }
   });
 
@@ -335,6 +474,10 @@ describe('payment response fields', () => {
     const payment = client.buildPaymentInfo(PAY_TO, '10000', 'micro');
     expect(await client.authorize(payment)).toMatchObject({ success: false, error: raw, transactionHash: TX });
     expect(request).toHaveBeenCalledTimes(1);
+
+    const proofRequest = stubFacilitator(429, { proof_of_payment: PROOF }, 'settle');
+    expect(await client.authorize(payment)).toMatchObject({ success: false, error: 'settlement_unconfirmed' });
+    expect(proofRequest).toHaveBeenCalledTimes(1);
   });
 
   it('answers the Express verification result', async () => {

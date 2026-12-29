@@ -392,23 +392,32 @@ function reconciliationCodeIn(body: object): string | undefined {
   return undefined;
 }
 
-function receiptReportsSubmission(value: unknown): boolean {
+function proofReportsSubmission(value: unknown): boolean {
+  return !!(value && typeof value === 'object' &&
+    stringField(value as Record<string, unknown>, 'transactionHash')?.trim());
+}
+
+function receiptReportsSubmission(value: unknown, operation: 'verify' | 'settle'): boolean {
   try {
     const receipt = parseFacilitatorReceipt(value);
     const id = receipt?.settlement?.id;
-    return receipt?.operation === 'settle' && receipt.status === 'confirmed' && typeof id === 'string' && id.trim() !== '';
+    return receipt?.operation === 'settle' && (operation === 'settle' || receipt.status === 'confirmed') &&
+      typeof id === 'string' && id.trim() !== '';
   } catch {
     return false;
   }
 }
 
 /** The payment reader only supplies fields that require reconciliation. */
-export function paymentReconciliationFields(body: unknown) {
+export function paymentReconciliationFields(body: unknown, operation: 'verify' | 'settle' = 'verify') {
   if (!body || typeof body !== 'object') return undefined;
   const source = body as Record<string, unknown>;
   const transaction = transactionHashIn(source, true);
+  // Nested evidence vetoes retries without promoting its identifier to a response field.
+  const submitted = receiptReportsSubmission(source.receipt, operation) ||
+    (operation === 'settle' && (proofReportsSubmission(source.proofOfPayment) || proofReportsSubmission(source.proof_of_payment)));
   const errorCode = reconciliationCodeIn(source) ??
-    (transaction === undefined && receiptReportsSubmission(source.receipt) ? SETTLEMENT_UNCONFIRMED : undefined);
+    (transaction === undefined && submitted ? SETTLEMENT_UNCONFIRMED : undefined);
   if (errorCode === undefined && transaction === undefined) return undefined;
   return {
     ...(errorCode !== undefined ? { errorCode } : {}),
@@ -652,23 +661,24 @@ export interface FacilitatorFetchOptions {
 const defaultSleep = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms));
 
-function isPaymentPost(url: string, method: string | undefined): boolean {
-  if (method?.toUpperCase() !== 'POST') return false;
+function paymentPostOperation(url: string, method: string | undefined): 'verify' | 'settle' | undefined {
+  if (method?.toUpperCase() !== 'POST') return undefined;
   try {
-    return /\/(?:verify|settle)\/?$/.test(new URL(url, 'http://localhost').pathname);
+    const operation = new URL(url, 'http://localhost').pathname.match(/\/(verify|settle)\/?$/)?.[1];
+    if (operation === 'verify' || operation === 'settle') return operation;
   } catch {
-    return false;
+    return undefined;
   }
 }
 
-function reconcilePaymentError(error: FacilitatorErrorInfo): FacilitatorErrorInfo {
+function reconcilePaymentError(error: FacilitatorErrorInfo, operation: 'verify' | 'settle'): FacilitatorErrorInfo {
   let body: unknown;
   try {
     body = JSON.parse(error.body);
   } catch {
     return error;
   }
-  return { ...error, ...paymentReconciliationFields(body) };
+  return { ...error, ...paymentReconciliationFields(body, operation) };
 }
 
 /**
@@ -692,7 +702,7 @@ export async function facilitatorFetch(
   const canReplay = options.canReplay ?? ((info: FacilitatorErrorInfo) => info.safeToReplay);
   const doFetch = options.fetchImpl ?? fetch;
   const sleep = options.sleepImpl ?? defaultSleep;
-  const payment = isPaymentPost(url, init.method);
+  const operation = paymentPostOperation(url, init.method);
 
   let attempt = 0;
   for (;;) {
@@ -710,7 +720,7 @@ export async function facilitatorFetch(
     if (response.ok) return { response };
 
     const legacyError = await readFacilitatorError(response);
-    const error = payment ? reconcilePaymentError(legacyError) : legacyError;
+    const error = operation ? reconcilePaymentError(legacyError, operation) : legacyError;
     if (attempt >= retries || !error.retryable || !canReplay(error)) {
       return { response, error };
     }

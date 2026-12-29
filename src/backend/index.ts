@@ -1107,18 +1107,18 @@ function isReplayed(response: { headers?: { get?: (name: string) => string | nul
  * such a call cannot have admitted the authorization, so a replay reached it
  * through possession of the payment alone. Answered the way facilitator 2.39.0
  * answers it -- `authorization_already_settled` / `authorization_in_flight` --
- * without the success artefacts a caller could deliver on. The receipt stays.
- * A replayed rejection is still the original rejection and passes unchanged.
+ * without the success artefacts a caller could deliver on. Replayed failures
+ * retain their verdict, with transaction details kept behind the binding.
  */
 function refuseUnboundReplay(result: SettleResponse): SettleResponse {
   if (!result.replayed) return result;
   const reconcile = requiresPaymentReconciliation(result, result.transactionHash);
   const pending = result.receipt?.status === 'pending' || result.receipt?.status === 'unknown'
     || result.errorCode === 'settlement_in_progress' || reconcile;
-  if (!result.success && !pending) return result;
+  if (!result.success && !pending && result.status === undefined) return result;
   const {
     transactionHash: _tx, proofOfPayment: _proof, paymentId: _id, transaction: _t,
-    retryAfterSeconds, ...rest
+    reason: _reason, retryAfterSeconds, ...rest
   } = result;
   if (result.success) {
     return { ...rest, success: false, error: AUTHORIZATION_ALREADY_SETTLED,
@@ -1126,7 +1126,14 @@ function refuseUnboundReplay(result: SettleResponse): SettleResponse {
   }
   if (reconcile) {
     const errorCode = isPaymentReconciliationCode(result.errorCode) ? result.errorCode : SETTLEMENT_UNCONFIRMED;
-    return { ...rest, error: 'Payment status is unconfirmed', errorCode, retryable: false, safeToReplay: false };
+    return { ...rest, receipt: null, error: 'Payment status is unconfirmed', errorCode, retryable: false, safeToReplay: false };
+  }
+  if (result.status !== undefined) {
+    const { errorCode, ...failure } = rest;
+    return {
+      ...failure, receipt: null, error: 'Payment settlement failed', retryAfterSeconds,
+      ...(errorCode === AUTHORIZATION_IN_FLIGHT || errorCode === 'idempotency_key_conflict' ? { errorCode } : {}),
+    };
   }
   return { ...rest, success: false, error: AUTHORIZATION_IN_FLIGHT, errorCode: AUTHORIZATION_IN_FLIGHT,
     retryable: true, safeToReplay: false, retryAfterSeconds: retryAfterSeconds ?? DEFAULT_RETRY_AFTER_SECONDS };
@@ -1134,7 +1141,7 @@ function refuseUnboundReplay(result: SettleResponse): SettleResponse {
 
 function reconcileSettleResult(result: SettleResponse, body: unknown, replayed: boolean): SettleResponse {
   if (result.success) return result;
-  const evidence = paymentReconciliationFields(body);
+  const evidence = paymentReconciliationFields(body, 'settle');
   if (!evidence) return result;
   const { transaction, ...fields } = evidence;
   return {
@@ -1409,19 +1416,21 @@ export class FacilitatorClient {
         { timeoutMs: settleTimeout, retries: this.retries, fetchImpl: stackKeyFetcher(this) },
       );
 
+      replayed = isReplayed(response);
       if (error) {
-        return {
+        const failed: SettleResponse = {
           success: false,
           error: error.error,
           ...failureFields(error),
           receipt: receiptFromErrorBody(error.body),
+          ...(replayed ? { replayed: true } : {}),
           idempotencyKey,
         };
+        return unbound ? refuseUnboundReplay(failed) : failed;
       }
 
       const result = await response.json();
       decoded = result;
-      replayed = isReplayed(response);
       // Read all three spellings. The facilitator's canonical name for this
       // field is `transaction`, and this client used to read only the two
       // camel/snake variants — so it silently returned `undefined` for the
@@ -8293,7 +8302,7 @@ export class AdvancedEscrowClient {
             salt: wirePaymentInfo.salt,
           };
         }
-        const evidence = paymentReconciliationFields(result);
+        const evidence = paymentReconciliationFields(result, 'settle');
         return {
           success: false,
           error: evidence?.errorCode ?? result.errorReason,
@@ -8562,7 +8571,7 @@ export class AdvancedEscrowClient {
         // name the status and what the body DID carry so the caller has a
         // thread to pull. Divergence between the two SDKs is exactly what let
         // the escrow-window bug live in one of them for weeks.
-        const evidence = paymentReconciliationFields(result);
+        const evidence = paymentReconciliationFields(result, 'settle');
         return {
           ...evidence,
           success: false,
@@ -8719,7 +8728,7 @@ export class AdvancedEscrowClient {
             transactionHash: result.transaction || result.transactionHash || result.transaction_hash,
           };
         }
-        const evidence = paymentReconciliationFields(result);
+        const evidence = paymentReconciliationFields(result, 'settle');
         return {
           ...evidence,
           success: false,
