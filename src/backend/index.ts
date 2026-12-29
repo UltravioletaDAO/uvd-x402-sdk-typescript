@@ -112,6 +112,8 @@ import {
   paymentReconciliationFields,
   parseFacilitatorErrorBody,
   readFacilitatorError,
+  readSettlementErrorReason,
+  settlementErrorReason,
 } from './facilitator-error';
 import type { FacilitatorErrorInfo, FacilitatorFailureFields } from './facilitator-error';
 import { bindStackKey, stackKeyFetch, stackKeyFetcher } from './stack-key';
@@ -1100,6 +1102,17 @@ function isReplayed(response: { headers?: { get?: (name: string) => string | nul
   }
 }
 
+// Keep the original response available for unbound replays without publishing
+// the additional diagnostic in the response shape.
+const replayWithoutDiagnostic = new WeakMap<SettleResponse, SettleResponse>();
+
+function withSettlementDiagnostic(result: SettleResponse, errorReason: string | undefined, replayed: boolean): SettleResponse {
+  if (errorReason === undefined) return result;
+  const detailed = { ...result, errorReason };
+  if (replayed) replayWithoutDiagnostic.set(detailed, result);
+  return detailed;
+}
+
 /**
  * A replay that the request did not bind is somebody else's purchase.
  *
@@ -1111,6 +1124,7 @@ function isReplayed(response: { headers?: { get?: (name: string) => string | nul
  * retain their verdict, with transaction details kept behind the binding.
  */
 function refuseUnboundReplay(result: SettleResponse): SettleResponse {
+  result = replayWithoutDiagnostic.get(result) ?? result;
   if (!result.replayed) return result;
   const reconcile = requiresPaymentReconciliation(result, result.transactionHash);
   const pending = result.receipt?.status === 'pending' || result.receipt?.status === 'unknown'
@@ -1397,6 +1411,7 @@ export class FacilitatorClient {
 
     let decoded: unknown;
     let replayed = false;
+    let diagnostic: string | undefined;
     try {
       // A `/settle` refusal that the facilitator proved it did not execute is
       // replayed here with the SAME authorization. That is safe twice over: the
@@ -1418,19 +1433,20 @@ export class FacilitatorClient {
 
       replayed = isReplayed(response);
       if (error) {
-        const failed: SettleResponse = {
+        const failed = withSettlementDiagnostic({
           success: false,
           error: error.error,
           ...failureFields(error),
           receipt: receiptFromErrorBody(error.body),
           ...(replayed ? { replayed: true } : {}),
           idempotencyKey,
-        };
+        }, readSettlementErrorReason(error.body), replayed);
         return unbound ? refuseUnboundReplay(failed) : failed;
       }
 
       const result = await response.json();
       decoded = result;
+      if (result.success === false) diagnostic = settlementErrorReason(result);
       // Read all three spellings. The facilitator's canonical name for this
       // field is `transaction`, and this client used to read only the two
       // camel/snake variants — so it silently returned `undefined` for the
@@ -1489,7 +1505,7 @@ export class FacilitatorClient {
         ...(replayed ? { replayed: true } : {}),
         idempotencyKey,
       };
-      const reconciled = reconcileSettleResult(settled, decoded, replayed);
+      const reconciled = withSettlementDiagnostic(reconcileSettleResult(settled, decoded, replayed), diagnostic, replayed);
       return unbound ? refuseUnboundReplay(reconciled) : reconciled;
     } catch (error) {
       // Timeout or connection failure. The write may have landed -- this is the
@@ -1497,7 +1513,7 @@ export class FacilitatorClient {
       // replayed automatically. Reconcile on-chain, or by transaction hash,
       // before sending anything again -- with `idempotencyKey`, which is what
       // gets the original answer back.
-      const result = reconcileSettleResult({
+      const reconciled = reconcileSettleResult({
         success: false,
         error: error instanceof Error ? error.message : 'Unknown error',
         retryable: true,
@@ -1505,6 +1521,7 @@ export class FacilitatorClient {
         retryAfterSeconds: DEFAULT_RETRY_AFTER_SECONDS,
         idempotencyKey,
       }, decoded, replayed);
+      const result = withSettlementDiagnostic(reconciled, diagnostic, replayed);
       return unbound ? refuseUnboundReplay(result) : result;
     }
   }

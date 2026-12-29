@@ -362,6 +362,13 @@ const RECONCILIATION_CODES = new Set([
 ]);
 const PAYMENT_CODE_FIELDS = ['error', 'errorReason', 'error_reason', 'invalidReason',
   'code', 'errorCode', 'error_code', 'reason', 'status'] as const;
+const SETTLEMENT_DIAGNOSTIC_CODES = new Set([
+  ...WRITER_LEASE_REASONS, AUTHORIZATION_IN_FLIGHT, 'idempotency_key_conflict',
+  'invalid_address', 'invalid_request_body', 'invalid_signature', 'invalid_exact_evm_payload_signature',
+  'contract_call_failed',
+  'settlement_in_progress', 'idempotency_store_unavailable', 'receipt_store_unavailable',
+  'upstream_rpc_unavailable', 'upstream_nonce_or_mempool', 'upstream_rate_limited', 'facilitator_signer_unfunded',
+]);
 
 function codeToken(value: unknown): string {
   return typeof value === 'string'
@@ -372,6 +379,25 @@ function codeToken(value: unknown): string {
 export function isPaymentReconciliationCode(value: unknown): value is string {
   const token = codeToken(value);
   return RECONCILIATION_CODES.has(token) || isUsedAuthorizationCode(token);
+}
+
+/** Read a top-level settlement diagnostic for errorReason, independent of errorCode's payment policy. */
+export function settlementErrorReason(body: unknown): string | undefined {
+  if (!body || typeof body !== 'object') return undefined;
+  const source = body as Record<string, unknown>;
+  for (const field of ['errorReason', 'error_reason', 'invalidReason', 'error']) {
+    const value = stringField(source, field);
+    if (SETTLEMENT_DIAGNOSTIC_CODES.has(codeToken(value)) || isPaymentReconciliationCode(value)) return value;
+  }
+  return undefined;
+}
+
+export function readSettlementErrorReason(body: string): string | undefined {
+  try {
+    return settlementErrorReason(JSON.parse(body));
+  } catch {
+    return undefined;
+  }
 }
 
 function reconciliationCodeIn(body: object): string | undefined {
@@ -506,7 +532,7 @@ function isUsedAuthorizationCode(token: string): boolean {
   return (
     token === AUTHORIZATION_ALREADY_SETTLED ||
     token === RECEIPT_REQUEST_CONFLICT ||
-    token.replace(/[_\s-]/g, '') === 'transactionalreadysubmitted'
+    token.replace(/[._\s-]/g, '') === 'transactionalreadysubmitted'
   );
 }
 

@@ -144,7 +144,111 @@ describe('settlement response matrix', () => {
   });
 });
 
+describe('settlement diagnostics', () => {
+  it.each([429, 503].flatMap(status => [
+    [status, 'transaction.already.submitted'],
+    [status, 'transaction.already.submitted' + REF],
+    [status, '  TRANSACTION.ALREADY.SUBMITTED' + REF + '  '],
+  ] as const))('reads a submitted transaction on HTTP %i with %j', async (status, raw) => {
+    const field = status === 429 ? 'error' : 'error_reason';
+    const { decision, result } = await observe(status, {
+      success: false, [field]: raw, ...(status === 503 ? { reason: 'holder_unknown' } : {}),
+    });
+    expect(decision).toEqual(OUTCOMES.A);
+    expect(result).toMatchObject({ errorCode: raw, retryable: false, safeToReplay: false });
+    expect(result.retryAfterSeconds).toBeUndefined();
+  });
+
+  it.each([200, 400, 429, 503].flatMap(status => FIELDS.map(field => [status, field] as const)))(
+    'retains the wire diagnostic on HTTP %i with %s',
+    async (status, field) => {
+      for (const suffix of ['', REF]) {
+        const raw = 'invalid_address' + suffix;
+        const { decision, result } = await observe(status, {
+          success: false, [field]: raw, ...(status === 503 ? { reason: 'holder_unknown' } : {}),
+        });
+        expect(result.errorReason).toBe(raw);
+        expect(decision).toEqual(status === 429 || status === 503 ? OUTCOMES.D : OUTCOMES.A);
+      }
+    },
+  );
+
+  it.each([
+    [400, 'contract_call_failed', OUTCOMES.A],
+    [429, 'upstream_rate_limited', OUTCOMES.D],
+  ] as const)('retains %s HTTP diagnostics for %s', async (status, code, baseline) => {
+    const raw = code + REF;
+    const { decision, result } = await observe(status, { success: false, invalidReason: raw });
+    expect(result.errorReason).toBe(raw);
+    expect(decision).toEqual(baseline);
+  });
+
+  it.each([200, 400, 409, 429])('uses the original retry policy for HTTP %i with an alias', async status => {
+    for (const raw of ['authorization_in_flight', ' AUTHORIZATION_IN_FLIGHT' + REF + ' ']) {
+      const { decision, result, response } = await observe(status, { success: false, error_reason: raw });
+      expect(result.errorReason).toBe(raw);
+      expect(result.errorCode).toBeUndefined();
+      expect(decision).toEqual(status === 429 ? OUTCOMES.D : OUTCOMES.A);
+      if (status === 409) expect(response.status).toBe(409);
+    }
+  });
+
+  it.each(['future.token', 'transaction.already.submitted猫', 'transaction.already.submitted (ref: other)',
+    '0xinvalid_address', '0Xinvalid_address', 'invalid_address (ref: other)', null, '　',
+    42, { code: 'invalid_address' }, ['invalid_address']])('keeps the original response for %j', async value => {
+    const { decision, result } = await observe(429, { error: 'future_token', invalidReason: value });
+    expect(decision).toEqual(OUTCOMES.D);
+    expect(result.errorCode).toBe('future_token');
+    expect(result.errorReason).toBeUndefined();
+  });
+
+  it('keeps the settlement policy for a non-JSON HTTP reply', async () => {
+    const request = vi.fn(async () => new Response('<html>Service unavailable</html>', { status: 429, headers: { 'Retry-After': '0' } }));
+    vi.stubGlobal('fetch', request);
+    const result = await new FacilitatorClient({ baseUrl: FACILITATOR }).settle(HEADER, REQUIREMENTS);
+    expect(result).toMatchObject({ status: 429, retryable: true, safeToReplay: true });
+    expect(result.errorReason).toBeUndefined();
+    expect(request).toHaveBeenCalledTimes(3);
+  });
+
+  it('retains the diagnostic when the receipt cannot be read', async () => {
+    const raw = 'invalid_address' + REF;
+    const { decision, result } = await observe(200, { success: false, invalidReason: raw, receipt: {} });
+    expect(decision).toEqual(OUTCOMES.C);
+    expect(result.errorReason).toBe(raw);
+  });
+
+  it.each([[200, undefined], [200, {}], [400, undefined]] as const)(
+    'returns the replay diagnostic to its binding on HTTP %i with receipt %j',
+    async (status, receipt) => {
+      const raw = 'invalid_address' + REF;
+      stubFacilitator(status, { success: false, invalidReason: raw, receipt }, 'settle', { 'Idempotent-Replayed': 'true' });
+      const client = new FacilitatorClient({ baseUrl: FACILITATOR });
+      const bound = await client.settle(HEADER, REQUIREMENTS, { idempotencyKey: 'original-merchant-key' });
+      const unbound = await client.settle(HEADER, REQUIREMENTS);
+      expect(bound).toMatchObject({ success: false, errorReason: raw });
+      expect(unbound).toMatchObject({ success: false });
+      expect(unbound.errorReason).toBeUndefined();
+    },
+  );
+});
+
 describe('payment response fields', () => {
+  it('propagates the replay diagnostic with the purchase context', async () => {
+    const raw = 'invalid_address' + REF;
+    const context = purchaseContextHeader({
+      ...createPurchaseContext(), method: 'GET', url: RESOURCE, bodySha256: vectors.cases[0].receipt.request.bodySha256!,
+    });
+    const receipt = { ...vectors.cases[0].receipt, status: 'rejected', settlement: null };
+    for (const bound of [false, true]) {
+      const { response } = await observe(200, { success: false, invalidReason: raw, receipt },
+        { 'Idempotent-Replayed': 'true' }, bound ? { 'X-UVD-Purchase': context } : {});
+      const propagated = JSON.parse(Buffer.from(response.headers.get('Payment-Response') ?? '', 'base64').toString());
+      expect(propagated.receipt).toMatchObject({ status: 'rejected' });
+      expect(propagated.errorReason).toBe(bound ? raw : undefined);
+    }
+  });
+
   it.each([' TRANSACTION_ALREADY_SUBMITTED ', 'TransactionAlreadySubmitted', 'transaction-already-submitted'])('reads %j', async code => {
     const { result, response, answer } = await observe(200, { success: false, error_reason: code + REF, error: 42 });
     expect(result.errorCode).toBe(code + REF);
@@ -239,9 +343,10 @@ describe('payment response fields', () => {
   });
 
   it('returns the successful settlement result', async () => {
-    stubFacilitator(200, { success: true, transaction: TX, errorReason: 'broadcast_uncertain' }, 'settle');
+    stubFacilitator(200, { success: true, transaction: TX, invalidReason: 'broadcast_uncertain' }, 'settle');
     const result = await new FacilitatorClient({ baseUrl: FACILITATOR }).settle(HEADER, REQUIREMENTS);
     expect(result).toMatchObject({ success: true, transactionHash: TX });
+    expect(result.errorReason).toBeUndefined();
     expect(result.retryable).toBeUndefined();
     expect(result.errorCode).toBeUndefined();
   });
