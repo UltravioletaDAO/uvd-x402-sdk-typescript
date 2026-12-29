@@ -1,3 +1,5 @@
+import { parseFacilitatorReceipt } from '../receipts';
+
 /**
  * Reading a facilitator refusal as DATA instead of prose.
  *
@@ -338,18 +340,81 @@ function stringField(source: Record<string, unknown>, key: string): string | und
  * Ported from the Python SDK's `_extract_tx_hash_from_body`
  * (`uvd_x402_sdk/client.py`), which had the wider read first.
  */
-function transactionHashIn(source: Record<string, unknown>): string | undefined {
+function transactionHashIn(source: Record<string, unknown>, payment = false): string | undefined {
+  const usable = (value: unknown): value is string =>
+    typeof value === 'string' && (payment ? value.trim() : value) !== '';
   const tx = source.transaction;
   if (tx && typeof tx === 'object') {
     const hash = (tx as Record<string, unknown>).hash;
-    if (typeof hash === 'string' && hash !== '') return hash;
+    if (usable(hash)) return hash;
   }
-  if (typeof tx === 'string' && tx !== '') return tx;
+  if (usable(tx)) return tx;
   for (const key of ['txHash', 'tx_hash', 'transaction_hash']) {
-    const value = stringField(source, key);
-    if (value !== undefined) return value;
+    const value = source[key];
+    if (usable(value)) return value;
+  }
+  return payment && usable(source.transactionHash) ? source.transactionHash : undefined;
+}
+
+const RECONCILIATION_CODES = new Set([
+  SETTLEMENT_UNCONFIRMED, 'broadcast_uncertain', 'receipt_pending', 'receipt_response_unreadable',
+  'idempotency_cache_corrupt', 'forward_unconfirmed',
+]);
+const PAYMENT_CODE_FIELDS = ['error', 'errorReason', 'error_reason', 'invalidReason',
+  'code', 'errorCode', 'error_code', 'reason', 'status'] as const;
+
+function codeToken(value: unknown): string {
+  return typeof value === 'string'
+    ? value.trim().replace(/\s*\(ref: [0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\)$/i, '').trim().toLowerCase()
+    : '';
+}
+
+export function isPaymentReconciliationCode(value: unknown): value is string {
+  const token = codeToken(value);
+  return RECONCILIATION_CODES.has(token) || isUsedAuthorizationCode(token);
+}
+
+function reconciliationCodeIn(body: object): string | undefined {
+  const pending = [body];
+  const seen = new Set<object>();
+  while (pending.length > 0) {
+    const item = pending.pop() as Record<string, unknown>;
+    if (seen.has(item)) continue;
+    seen.add(item);
+    for (const field of PAYMENT_CODE_FIELDS) {
+      const code = Object.hasOwn(item, field) ? item[field] : undefined;
+      if (isPaymentReconciliationCode(code)) return code;
+    }
+    for (const value of Object.values(item)) {
+      if (value && typeof value === 'object') pending.push(value);
+    }
   }
   return undefined;
+}
+
+function receiptReportsSubmission(value: unknown): boolean {
+  try {
+    const receipt = parseFacilitatorReceipt(value);
+    const id = receipt?.settlement?.id;
+    return receipt?.operation === 'settle' && receipt.status === 'confirmed' && typeof id === 'string' && id.trim() !== '';
+  } catch {
+    return false;
+  }
+}
+
+/** The payment reader only supplies fields that require reconciliation. */
+export function paymentReconciliationFields(body: unknown) {
+  if (!body || typeof body !== 'object') return undefined;
+  const source = body as Record<string, unknown>;
+  const transaction = transactionHashIn(source, true);
+  const errorCode = reconciliationCodeIn(source) ??
+    (transaction === undefined && receiptReportsSubmission(source.receipt) ? SETTLEMENT_UNCONFIRMED : undefined);
+  if (errorCode === undefined && transaction === undefined) return undefined;
+  return {
+    ...(errorCode !== undefined ? { errorCode } : {}),
+    ...(transaction !== undefined ? { transaction } : {}),
+    retryable: false, safeToReplay: false, retryAfterSeconds: undefined,
+  };
 }
 
 /**
@@ -413,7 +478,7 @@ function isDeclaredUnretryable(parsed: ParsedFacilitatorErrorBody): boolean {
 export function isSettlementUnconfirmed(failure: {
   errorCode?: string;
 }): boolean {
-  return failure.errorCode === SETTLEMENT_UNCONFIRMED;
+  return codeToken(failure.errorCode) === SETTLEMENT_UNCONFIRMED;
 }
 
 /**
@@ -425,9 +490,14 @@ export function isSettlementUnconfirmed(failure: {
  * not refused, and a new signature would pay a second time.
  */
 export function isAuthorizationAlreadyUsed(failure: { errorCode?: string }): boolean {
+  return isUsedAuthorizationCode(codeToken(failure.errorCode));
+}
+
+function isUsedAuthorizationCode(token: string): boolean {
   return (
-    failure.errorCode === AUTHORIZATION_ALREADY_SETTLED ||
-    failure.errorCode === RECEIPT_REQUEST_CONFLICT
+    token === AUTHORIZATION_ALREADY_SETTLED ||
+    token === RECEIPT_REQUEST_CONFLICT ||
+    token.replace(/[_\s-]/g, '') === 'transactionalreadysubmitted'
   );
 }
 
@@ -582,6 +652,25 @@ export interface FacilitatorFetchOptions {
 const defaultSleep = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms));
 
+function isPaymentPost(url: string, method: string | undefined): boolean {
+  if (method?.toUpperCase() !== 'POST') return false;
+  try {
+    return /\/(?:verify|settle)\/?$/.test(new URL(url, 'http://localhost').pathname);
+  } catch {
+    return false;
+  }
+}
+
+function reconcilePaymentError(error: FacilitatorErrorInfo): FacilitatorErrorInfo {
+  let body: unknown;
+  try {
+    body = JSON.parse(error.body);
+  } catch {
+    return error;
+  }
+  return { ...error, ...paymentReconciliationFields(body) };
+}
+
 /**
  * POST/GET the facilitator, replaying a refusal that provably executed nothing.
  *
@@ -603,6 +692,7 @@ export async function facilitatorFetch(
   const canReplay = options.canReplay ?? ((info: FacilitatorErrorInfo) => info.safeToReplay);
   const doFetch = options.fetchImpl ?? fetch;
   const sleep = options.sleepImpl ?? defaultSleep;
+  const payment = isPaymentPost(url, init.method);
 
   let attempt = 0;
   for (;;) {
@@ -619,7 +709,8 @@ export async function facilitatorFetch(
 
     if (response.ok) return { response };
 
-    const error = await readFacilitatorError(response);
+    const legacyError = await readFacilitatorError(response);
+    const error = payment ? reconcilePaymentError(legacyError) : legacyError;
     if (attempt >= retries || !error.retryable || !canReplay(error)) {
       return { response, error };
     }

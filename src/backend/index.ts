@@ -108,6 +108,8 @@ import {
   isReplayableLeaseReason,
   facilitatorFetch,
   failureFields,
+  isPaymentReconciliationCode,
+  paymentReconciliationFields,
   parseFacilitatorErrorBody,
   readFacilitatorError,
 } from './facilitator-error';
@@ -1110,8 +1112,9 @@ function isReplayed(response: { headers?: { get?: (name: string) => string | nul
  */
 function refuseUnboundReplay(result: SettleResponse): SettleResponse {
   if (!result.replayed) return result;
+  const reconcile = requiresPaymentReconciliation(result, result.transactionHash);
   const pending = result.receipt?.status === 'pending' || result.receipt?.status === 'unknown'
-    || result.errorCode === 'settlement_in_progress';
+    || result.errorCode === 'settlement_in_progress' || reconcile;
   if (!result.success && !pending) return result;
   const {
     transactionHash: _tx, proofOfPayment: _proof, paymentId: _id, transaction: _t,
@@ -1121,8 +1124,25 @@ function refuseUnboundReplay(result: SettleResponse): SettleResponse {
     return { ...rest, success: false, error: AUTHORIZATION_ALREADY_SETTLED,
       errorCode: AUTHORIZATION_ALREADY_SETTLED, retryable: false, safeToReplay: false };
   }
+  if (reconcile) {
+    const errorCode = isPaymentReconciliationCode(result.errorCode) ? result.errorCode : SETTLEMENT_UNCONFIRMED;
+    return { ...rest, error: 'Payment status is unconfirmed', errorCode, retryable: false, safeToReplay: false };
+  }
   return { ...rest, success: false, error: AUTHORIZATION_IN_FLIGHT, errorCode: AUTHORIZATION_IN_FLIGHT,
     retryable: true, safeToReplay: false, retryAfterSeconds: retryAfterSeconds ?? DEFAULT_RETRY_AFTER_SECONDS };
+}
+
+function reconcileSettleResult(result: SettleResponse, body: unknown, replayed: boolean): SettleResponse {
+  if (result.success) return result;
+  const evidence = paymentReconciliationFields(body);
+  if (!evidence) return result;
+  const { transaction, ...fields } = evidence;
+  return {
+    ...result,
+    ...fields,
+    ...(transaction === undefined ? {} : { transactionHash: transaction }),
+    ...(replayed ? { replayed: true } : {}),
+  };
 }
 
 /** Per-call options of {@link FacilitatorClient.verify} and {@link FacilitatorClient.settle}. */
@@ -1286,6 +1306,7 @@ export class FacilitatorClient {
       resolveEnvelopeVersion(paymentHeader, requirements, this.x402Version)
     );
 
+    let decoded: unknown;
     try {
       const { response, error } = await facilitatorFetch(
         `${this.baseUrl}/verify`,
@@ -1313,7 +1334,9 @@ export class FacilitatorClient {
       }
 
       const result = await response.json();
-      return { ...result, ...admittedVerdict(result), receipt: parseFacilitatorReceipt(result.receipt), idempotencyKey };
+      decoded = result;
+      const verified = { ...result, ...admittedVerdict(result), receipt: parseFacilitatorReceipt(result.receipt), idempotencyKey };
+      return result.isValid === false ? { ...verified, ...paymentReconciliationFields(result) } : verified;
     } catch (error) {
       // A thrown error is a transport failure (timeout, DNS, connection reset).
       // No verdict was reached either, so it is retryable for exactly the same
@@ -1325,6 +1348,7 @@ export class FacilitatorClient {
         safeToReplay: false,
         retryAfterSeconds: DEFAULT_RETRY_AFTER_SECONDS,
         idempotencyKey,
+        ...paymentReconciliationFields(decoded),
       };
     }
   }
@@ -1364,6 +1388,8 @@ export class FacilitatorClient {
     );
     const settleTimeout = this.getTimeout(requirements.network);
 
+    let decoded: unknown;
+    let replayed = false;
     try {
       // A `/settle` refusal that the facilitator proved it did not execute is
       // replayed here with the SAME authorization. That is safe twice over: the
@@ -1394,6 +1420,8 @@ export class FacilitatorClient {
       }
 
       const result = await response.json();
+      decoded = result;
+      replayed = isReplayed(response);
       // Read all three spellings. The facilitator's canonical name for this
       // field is `transaction`, and this client used to read only the two
       // camel/snake variants — so it silently returned `undefined` for the
@@ -1449,24 +1477,26 @@ export class FacilitatorClient {
         ...(result.receipt?.status === "unknown" || result.receipt?.status === "pending" ? { retryable: true, safeToReplay: false } : {}),
         // `202 settlement_in_progress` and friends: a 2xx that names its state.
         ...(!result.success && typeof result.error === 'string' && result.error ? { errorCode: result.error } : {}),
-        ...(isReplayed(response) ? { replayed: true } : {}),
+        ...(replayed ? { replayed: true } : {}),
         idempotencyKey,
       };
-      return unbound ? refuseUnboundReplay(settled) : settled;
+      const reconciled = reconcileSettleResult(settled, decoded, replayed);
+      return unbound ? refuseUnboundReplay(reconciled) : reconciled;
     } catch (error) {
       // Timeout or connection failure. The write may have landed -- this is the
       // same ambiguity as `forward_failed`, so it is retryable but never
       // replayed automatically. Reconcile on-chain, or by transaction hash,
       // before sending anything again -- with `idempotencyKey`, which is what
       // gets the original answer back.
-      return {
+      const result = reconcileSettleResult({
         success: false,
         error: error instanceof Error ? error.message : 'Unknown error',
         retryable: true,
         safeToReplay: false,
         retryAfterSeconds: DEFAULT_RETRY_AFTER_SECONDS,
         idempotencyKey,
-      };
+      }, decoded, replayed);
+      return unbound ? refuseUnboundReplay(result) : result;
     }
   }
 
@@ -2244,7 +2274,9 @@ export interface PaymentConflictResponse {
 export function buildPaymentConflictResponse(
   failure: FacilitatorFailureFields & { error?: string; invalidReason?: string },
 ): PaymentConflictResponse | null {
-  if (isAuthorizationInFlight(failure)) {
+  const transactionHash = 'transactionHash' in failure ? failure.transactionHash : undefined;
+  const reconcile = requiresPaymentReconciliation(failure, transactionHash);
+  if (isAuthorizationInFlight(failure) && !reconcile) {
     const { headers, body } = buildUnavailableResponse('Payment authorization in flight', failure);
     return { status: 503, headers, body: { ...body, reason: AUTHORIZATION_IN_FLIGHT } };
   }
@@ -2494,6 +2526,10 @@ export function createPaymentMiddleware(
         respondExpress(res, conflict);
         return;
       }
+      if (requiresPaymentReconciliation(verifyResult)) {
+        res.status(500).json(verificationReconciliationBody(verifyResult));
+        return;
+      }
       // 402 says "your payment was REJECTED, sign a new authorization". Sending
       // it for a facilitator that never reached a verdict is what makes the
       // buyer pay twice: their first authorization was never refused and is
@@ -2628,16 +2664,34 @@ export interface HonoMiddlewareOptions extends PaymentMiddlewareOptions {
  * JSON, and a bare `500` is only a convention.
  */
 function settlementFailureBody(
-  failure: FacilitatorFailureFields & { error?: string },
+  failure: SettleResponse,
   fallbackReason: string,
 ): Record<string, unknown> {
+  const reconcile = requiresPaymentReconciliation(failure, failure.transactionHash);
+  const code = isPaymentReconciliationCode(failure.errorCode) ? failure.errorCode : undefined;
+  const errorCode = reconcile ? code : failure.errorCode;
   return {
     error: 'Payment settlement failed',
-    reason: failure.error || fallbackReason,
+    reason: reconcile ? code ?? 'Payment status is unconfirmed' : failure.error || fallbackReason,
     retryable: false,
-    ...(failure.errorCode !== undefined ? { errorCode: failure.errorCode } : {}),
-    ...(failure.transaction !== undefined ? { transaction: failure.transaction } : {}),
-    ...(failure.paymentId !== undefined ? { paymentId: failure.paymentId } : {}),
+    ...(typeof errorCode === 'string' ? { errorCode } : {}),
+    ...(typeof failure.transaction === 'string' ? { transaction: failure.transaction } : {}),
+    ...(typeof failure.paymentId === 'string' ? { paymentId: failure.paymentId } : {}),
+  };
+}
+
+function requiresPaymentReconciliation(failure: FacilitatorFailureFields, transactionHash?: unknown): boolean {
+  const transaction = failure.transaction ?? transactionHash;
+  return failure.retryable === false && (isPaymentReconciliationCode(failure.errorCode) ||
+    (typeof transaction === 'string' && transaction.trim() !== ''));
+}
+
+function verificationReconciliationBody(failure: VerifyResponse): Record<string, unknown> {
+  return {
+    error: 'Payment status is unconfirmed',
+    retryable: false,
+    safeToReplay: false,
+    ...(isPaymentReconciliationCode(failure.errorCode) ? { errorCode: failure.errorCode } : {}),
   };
 }
 
@@ -2795,6 +2849,9 @@ function createAcceptsPaymentGate(input: HonoMiddlewareOptions) {
       // See the Express branch: an admitted authorization is 409 or 503.
       const conflict = buildPaymentConflictResponse(verifyResult);
       if (conflict) return { reply: conflict };
+      if (requiresPaymentReconciliation(verifyResult)) {
+        return reply(500, verificationReconciliationBody(verifyResult));
+      }
       // See respondUnavailable: 402 here would tell the buyer to sign again for
       // an authorization the facilitator never rejected.
       if (verifyResult.retryable) {
@@ -8236,7 +8293,12 @@ export class AdvancedEscrowClient {
             salt: wirePaymentInfo.salt,
           };
         }
-        return { success: false, error: result.errorReason };
+        const evidence = paymentReconciliationFields(result);
+        return {
+          success: false,
+          error: evidence?.errorCode ?? result.errorReason,
+          ...(evidence?.transaction !== undefined ? { transactionHash: evidence.transaction } : {}),
+        };
       } catch (fetchErr: any) {
         clearTimeout(timeoutId);
 
@@ -8500,11 +8562,14 @@ export class AdvancedEscrowClient {
         // name the status and what the body DID carry so the caller has a
         // thread to pull. Divergence between the two SDKs is exactly what let
         // the escrow-window bug live in one of them for weeks.
+        const evidence = paymentReconciliationFields(result);
         return {
+          ...evidence,
           success: false,
           error:
             result.errorReason ||
             result.error ||
+            evidence?.errorCode ||
             `Release refused with no reason (HTTP ${response.status}, body keys: ${Object.keys(result ?? {}).sort().join(', ') || 'none'})`,
         };
       } catch (fetchErr: any) {
@@ -8654,11 +8719,14 @@ export class AdvancedEscrowClient {
             transactionHash: result.transaction || result.transactionHash || result.transaction_hash,
           };
         }
+        const evidence = paymentReconciliationFields(result);
         return {
+          ...evidence,
           success: false,
           error:
             result.errorReason ||
             result.error ||
+            evidence?.errorCode ||
             `Refund refused with no reason (HTTP ${response.status}, body keys: ${Object.keys(result ?? {}).sort().join(', ') || 'none'})`,
         };
       } catch (fetchErr: any) {
