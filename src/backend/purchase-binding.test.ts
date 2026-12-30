@@ -226,11 +226,22 @@ describe('409s of an admitted authorization', () => {
   });
 
   it('authorization_in_flight: retryable to learn the verdict, never replayed automatically', async () => {
-    const calls = stubFacilitator(() => refused(AUTHORIZATION_IN_FLIGHT, settleReceipt('pending')));
+    const receipt = { ...settleReceipt('pending'), settlement: null };
+    const calls = stubFacilitator(() => refused(AUTHORIZATION_IN_FLIGHT, receipt));
     const result = await new FacilitatorClient({ retries: 2 }).settle(HEADER, REQUIREMENTS);
     expect(result).toMatchObject({ success: false, status: 409, errorCode: AUTHORIZATION_IN_FLIGHT, retryable: true, safeToReplay: false, retryAfterSeconds: 5 });
     expect(isAuthorizationInFlight(result)).toBe(true);
     expect(isAuthorizationAlreadyUsed(result)).toBe(false);
+    expect(calls).toHaveLength(1);
+  });
+
+  it('keeps the settlement retry veto for an in-flight authorization with a transaction', async () => {
+    const calls = stubFacilitator(() => refused(AUTHORIZATION_IN_FLIGHT, settleReceipt('pending')));
+    const result = await new FacilitatorClient({ retries: 2 }).settle(HEADER, REQUIREMENTS);
+    expect(result).toMatchObject({
+      success: false, status: 409, errorCode: 'settlement_unconfirmed', retryable: false, safeToReplay: false,
+    });
+    expect(result.retryAfterSeconds).toBeUndefined();
     expect(calls).toHaveLength(1);
   });
 
@@ -279,6 +290,37 @@ describe('Idempotent-Replayed on SettleResponse', () => {
     expect(result).toMatchObject({ success: true, replayed: true, transactionHash: TX, idempotencyKey });
   });
 
+  it('uses the original key to resume a failed settlement replay', async () => {
+    const idempotencyKey = createIdempotencyKey();
+    const receipt = settleReceipt('pending');
+    const calls = stubFacilitator((path, attempt) => {
+      if (path === 'verify') return VERIFIED();
+      return json({ transactionHash: TX, paymentId: 'payment-identifier', receipt, reason: 'holder_unknown' }, 503,
+        attempt === 0 ? { 'Retry-After': '0' } : { ...REPLAYED, 'Retry-After': '0' });
+    });
+    const client = new FacilitatorClient();
+    const first = await client.settle(HEADER, REQUIREMENTS, { idempotencyKey });
+    const fresh = await client.settle(HEADER, REQUIREMENTS);
+    const bound = await client.settle(HEADER, REQUIREMENTS, { idempotencyKey });
+    const combined = await client.verifyAndSettle(HEADER, REQUIREMENTS);
+    const failure = { retryable: false, safeToReplay: false };
+    expect(first).toMatchObject({ success: false, transaction: TX, ...failure });
+    expect(bound).toMatchObject({ success: false, replayed: true, transaction: TX, paymentId: 'payment-identifier', receipt, ...failure });
+    expect(fresh).toMatchObject({ success: false, replayed: true, receipt: null, ...failure });
+    expect(combined).toMatchObject({ verified: true, settled: false, replayed: true, ...failure });
+    for (const unbound of [fresh, combined]) {
+      expect(unbound).not.toHaveProperty('transaction');
+      expect(unbound).not.toHaveProperty('paymentId');
+      expect(unbound.retryAfterSeconds).toBeUndefined();
+      expect(unbound.error).not.toContain(TX);
+    }
+    expect(calls.map(call => call.path)).toEqual(['settle', 'settle', 'settle', 'verify', 'settle']);
+    expect(keyOf(calls[0])).toBe(idempotencyKey);
+    expect(keyOf(calls[1])).not.toBe(idempotencyKey);
+    expect(keyOf(calls[2])).toBe(idempotencyKey);
+    expect(keyOf(calls[3])).toBe(keyOf(calls[4]));
+  });
+
   it('a replay reached with a fresh key is somebody else\'s purchase: already settled, nothing to deliver on', async () => {
     stubFacilitator(() => json({ success: true, transaction: TX, network: 'base', receipt: settleReceipt() }, 200, REPLAYED));
     const result = await new FacilitatorClient({ retries: 0 }).settle(HEADER, REQUIREMENTS);
@@ -288,7 +330,8 @@ describe('Idempotent-Replayed on SettleResponse', () => {
   });
 
   it('an unbound replay of a settle in progress is in flight; a bound one keeps the facilitator\'s 202', async () => {
-    const inProgress = () => json({ success: false, error: 'settlement_in_progress', retryable: true, safeToReplay: false, receipt: settleReceipt('pending') }, 202, REPLAYED);
+    const receipt = { ...settleReceipt('pending'), settlement: null };
+    const inProgress = () => json({ success: false, error: 'settlement_in_progress', retryable: true, safeToReplay: false, receipt }, 202, REPLAYED);
     stubFacilitator(inProgress);
     const unbound = await new FacilitatorClient({ retries: 0 }).settle(HEADER, REQUIREMENTS);
     expect(unbound).toMatchObject({ success: false, replayed: true, errorCode: AUTHORIZATION_IN_FLIGHT, retryable: true, retryAfterSeconds: 5 });

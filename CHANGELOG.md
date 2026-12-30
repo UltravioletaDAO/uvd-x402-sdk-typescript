@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [2.118.4] - 2026-12-29
+
+- The SDK reads facilitator payment codes with a reference suffix and across error fields. A transaction or evidence of a submitted payment stops automatic settlement retries.
+
 ## [2.118.3] - 2026-12-24
 
 ### Deprecated
