@@ -1199,11 +1199,16 @@ export interface FacilitatorCallOptions {
 // A key generated for both steps of this call cannot bind an earlier purchase.
 const FRESH_VERIFICATION_KEY = Symbol('fresh verification key');
 
+/** Whether this call generates its own key: JavaScript callers may pass null as well as omit it. */
+function generatesIdempotencyKey(options: FacilitatorCallOptions): boolean {
+  return options.idempotencyKey == null;
+}
+
 function createFacilitatorBinding(options: FacilitatorCallOptions) {
   return {
     ...options,
     idempotencyKey: checkIdempotencyKey(options.idempotencyKey ?? createIdempotencyKey()),
-    ...(options.idempotencyKey == null ? { [FRESH_VERIFICATION_KEY]: true } : {}),
+    ...(generatesIdempotencyKey(options) ? { [FRESH_VERIFICATION_KEY]: true } : {}),
   };
 }
 
@@ -1364,7 +1369,7 @@ export class FacilitatorClient {
   ): Promise<VerifyResponse> {
     const idempotencyKey = checkIdempotencyKey(options.idempotencyKey ?? createIdempotencyKey());
     const unbound = !options.receiptContext &&
-      (options.idempotencyKey == null || FRESH_VERIFICATION_KEY in options);
+      (generatesIdempotencyKey(options) || FRESH_VERIFICATION_KEY in options);
     // Not `buildVerifyRequest` any more. That one only speaks v1, so a seller
     // advertising CAIP-2 -- which this SDK's own Hono middleware does by itself
     // -- could not reach the facilitator at all: the body came back 400 with
@@ -1452,7 +1457,7 @@ export class FacilitatorClient {
   ): Promise<SettleResponse> {
     // A fresh key with no purchase context binds nothing an earlier settle
     // could have admitted, so any replay this call receives is unbound.
-    const unbound = options.idempotencyKey === undefined && !options.receiptContext;
+    const unbound = generatesIdempotencyKey(options) && !options.receiptContext;
     const idempotencyKey = checkIdempotencyKey(options.idempotencyKey ?? createIdempotencyKey());
     const body = buildSettleRequestForVersion(
       paymentHeader,

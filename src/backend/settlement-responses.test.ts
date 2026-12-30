@@ -349,6 +349,18 @@ describe('verification replay diagnostics', () => {
     expect(await client.verifyAndSettle(HEADER, REQUIREMENTS, options)).toMatchObject({ errorCode: code });
   });
 
+  it.each([
+    ['omitted', undefined, false], ['null', null, false], ['the original key', 'test-existing-purchase-key', true],
+  ])('keeps a settle replay reference with the original purchase when the key is %s', async (_name, key, bound) => {
+    stubFacilitator(200, { success: false, invalidReason: raw }, 'settle', replayed);
+    const client = new FacilitatorClient({ baseUrl: FACILITATOR });
+    const options = key === undefined ? {} : { idempotencyKey: key as string };
+    const result = await client.settle(HEADER, REQUIREMENTS, options);
+    expect(JSON.stringify(result).toLowerCase().includes(REF.trim())).toBe(bound);
+    expect(result).toMatchObject({ success: false, retryable: false, safeToReplay: false });
+    expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1);
+  });
+
   it('does not promote an opaque error code when removing its reference', async () => {
     stubFacilitator(200, { isValid: false, errorCode: 'authorization_in_flight' + REF }, 'verify', replayed);
     const response = await paywall(new Request(RESOURCE, { headers: { 'X-PAYMENT': PAYMENT } }));
