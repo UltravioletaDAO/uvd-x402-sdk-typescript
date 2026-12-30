@@ -106,7 +106,10 @@ export function chainToCAIP2(chainName: string): string {
   // guard in this SDK uses. A fabricated id is worse than a missing one: the
   // missing one is refused loudly, the fabricated one ships.
   const chain = getChainByName(chainName);
-  const caip2 = CAIP2_IDENTIFIERS[(chain?.name ?? chainName).toLowerCase()];
+  // The table's own entries only: a plain object answers `constructor` with an
+  // inherited function, which is no CAIP-2 id.
+  const key = (chain?.name ?? chainName).toLowerCase();
+  const caip2 = Object.hasOwn(CAIP2_IDENTIFIERS, key) ? CAIP2_IDENTIFIERS[key] : undefined;
   if (caip2) {
     return caip2;
   }
@@ -130,8 +133,9 @@ export function chainToCAIP2(chainName: string): string {
  * @returns Chain name or null if unknown
  */
 export function caip2ToChain(caip2: string): string | null {
-  // Check direct mapping
-  if (CAIP2_TO_CHAIN[caip2]) {
+  // Check direct mapping: its own entries only, so `toString` or `constructor`
+  // is no chain name (they are members every plain object inherits).
+  if (Object.hasOwn(CAIP2_TO_CHAIN, caip2)) {
     return CAIP2_TO_CHAIN[caip2];
   }
 

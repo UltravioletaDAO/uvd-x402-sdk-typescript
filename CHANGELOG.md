@@ -2,6 +2,200 @@
 
 ## [Unreleased]
 
+## [2.118.4] - 2026-12-29
+
+- The SDK reads facilitator payment codes with a reference suffix and across error fields. A transaction or evidence of a submitted payment stops automatic settlement retries.
+
+## [2.118.3] - 2026-12-24
+
+### Deprecated
+
+- `Erc8004Client.appendResponse`, which never worked, no longer sends a request. `POST /feedback/response` requires `clientAddress`, the method has no parameter for it, and the facilitator answered `400` to its body. It now answers at once, without network, `success: false` with `error` = `"appendResponse is deprecated and never worked: the facilitator requires a signed response. Use prepareRelayedResponse and submitRelayedResponse instead."`, the caller's `network`, `retryable: false` and `safeToReplay: false`. The arguments did not change and it still does not throw. What a caller can notice: `error` no longer starts with `Facilitator error:`, and there is no `status`, because nothing was sent. Same answer and same text as `append_response` in the Python SDK from 0.116.1 (PR #96 of `uvd-x402-sdk-python`), with its method names; Python also emits a `DeprecationWarning`.
+
+### Docs
+
+- The README responds to feedback with `prepareRelayedResponse` + `submitRelayedResponse`, where the responder signs. The example compares the typed data with what it asked for before signing, and delegates the account only to the chain and the delegate in this SDK's table (`reputationChain`), never to the ones in the answer.
+
+## [2.118.2] - 2026-12-14
+
+### Fixed
+
+- Network lookups read only their tables' own entries: `getChainByName` and its `CHAIN_ALIASES` (so `isChainSupported`, `getNetworkType`, `getTokenConfig` and every helper that takes a chain name), `chainToCAIP2`, `caip2ToChain` and `getFacilitatorAddress`. A network name that is also a member every object inherits (`'constructor'`, `'__proto__'`, `'toString'` and the rest of `Object.prototype`, in any case where the lookup folds case) is an unknown network: `getChainByName` returns `undefined`, `isChainSupported` `false`, `caip2ToChain` `null`, `chainToCAIP2` hands the name back as it came, and `getFacilitatorAddress` falls back to the address of the network type it is given (`undefined` without one). Same rule as 2.118.1's for `tokenType`.
+- `X402Client.fetch` skips an offer whose network this SDK has no chain for and reads the rest of the 402: the cheapest pick, or `select`, chooses among the offers on known networks only. Before, such an offer stayed in the list with `chainName: null`, and when it was the cheapest it was the one chosen, so the call ended in `CHAIN_NOT_SUPPORTED` with a payable offer right beside it.
+- `X402Client`'s `rpcOverrides` and `customChains` apply only to chains the registry holds; any other key is ignored.
+
+### Changed
+
+- `select` no longer receives offers on unknown networks: every offer it gets has a `chainName`. For CAIP-2 identifiers, the buyer checks that the namespace and reference match the chain's canonical identifier.
+- When no offer of a 402 is left to pay and at least one was skipped for its network, `fetch` still throws `CHAIN_NOT_SUPPORTED` without signing. It now names every skipped network, in the message and in `details.networks`; `details.unreadable` and `details.inexactAmounts` carry the offers it could not read. It is thrown before `maxAmount` and the purchase policy are applied: they used to judge the unknown offer first, so a ceiling below its price threw `PAYMENT_EXCEEDS_MAX`, and a policy could refuse it, before the network was checked.
+- An unknown network includes the CAIP-2 ids that `CAIP2_IDENTIFIERS` lists for seven EVM testnets the chain registry does not hold (`base-sepolia`, `ethereum-sepolia`, `polygon-amoy`, `arbitrum-sepolia`, `optimism-sepolia`, `celo-sepolia`, `avalanche-fuji`; `eip155:84532` is Base Sepolia). `caip2ToChain` still names them; `X402Client` could never switch to them, and now skips their offers like any other unknown network.
+
+### Unchanged
+
+- Every registered chain and every alias resolves to the same entry as in 2.118.1, in any case, and so do the CAIP-2 ids both ways. A 402 whose offers all use canonical identifiers or supported flat names or aliases is read, chosen and paid as before.
+
+## [2.118.1] - 2026-12-14
+
+### Fixed
+
+- `getTokenConfig`, `isTokenSupported` and `getChainsByToken` read only a chain's own `tokens` entries. A `tokenType` that names a member every object inherits (`'constructor'`, `'toString'`, `'__proto__'` and the rest of `Object.prototype`), which reaches them from untyped JavaScript or JSON, resolves no token: `undefined`, `false` and `[]`. So `buildPaymentRequirements` refuses it as unsupported (`Token constructor is not supported on base`), and `generatePaymentOptions` skips it, as it skips any token a chain does not register. Measured on 2.118.0: those functions returned that member as if it were a token (`getChainsByToken` listed 26 chains), `buildPaymentRequirements` on EVM chains and `generatePaymentOptions` on base failed with `Invalid token decimals: undefined`, and on Hedera `buildPaymentRequirements` returned requirements for native USDC with `maxAmountRequired` `1000000000000000000` for `"1.00"`.
+- On Hedera, `buildPaymentRequirements` refuses any `tokenType` other than `'usdc'` before looking it up in the registry, in the same order as the Python SDK's Hedera client and with its message: `Hedera payments support native USDC only; HBAR is for network fees`. The native Hedera requirements always name USDC as the asset, so another registered token would only have changed the decimals the amount was scaled by. A token Hedera does not register (`'eurc'`, `'hbar'`) was refused before as well, with `Token eurc is not supported on hedera`; only the message changes.
+
+### Changed
+
+- `StellarProvider.signPayment` draws the Soroban authorization nonce from a cryptographic random generator, `randomBytes` of `@noble/hashes` (the source of the wagmi adapter's EIP-3009 nonce since 2.118.0), instead of `Math.random`. It is still a JSON number in the payload: 53 random bits, from 0 to `Number.MAX_SAFE_INTEGER`. A runtime with no secure random source gets a `PAYMENT_FAILED` error instead of a nonce.
+
+### Unchanged
+
+- Every `tokenType` a chain registers resolves to the same entry as in 2.118.0, and `'usdc'` still falls back to the chain's `usdc` entry. On Hedera, a call without `tokenType` returns the same requirements (`"1.00"` is `1000000` atomic USDC).
+
+## [2.118.0] - 2026-12-14
+
+Thanks to @animus3d (#80).
+
+### Added
+
+- `buildPaymentRequirements` takes an optional `tokenType` (default `'usdc'`), which `buildErc8004PaymentRequirements` passes through: `asset` is that token's address in the chain registry (`getTokenConfig`) and `maxAmountRequired` is `amount` at that token's decimals. The amount is in the token's own unit, not in dollars: with `tokenType: 'eurc'`, `"5.00"` asks for 5 euros (`5000000`). A token the chain does not register throws (`Token eurc is not supported on optimism`) instead of falling back to USDC. A token that is not USD-pegged is still refused, except EURC when named explicitly, the same rule as `generatePaymentOptions`. `create402Response` and `createPaymentMiddleware` take it too, since they build their requirements from the same options. A buyer on `X402Client.fetch` passes the same `tokenType`: with another one the client refuses the offer (`NO_ACCEPTABLE_PAYMENT`) rather than sign a different asset.
+
+### Changed
+
+- The 32-byte EIP-3009 nonce comes from a cryptographic random generator in `X402Client.createPayment` (EVM chains) and `EVMProvider.signPayment`, through `ethers.randomBytes`, and in the wagmi adapter (`createPaymentFromWalletClient` and the helpers built on it), through `randomBytes` of `@noble/hashes`. Before, the first two used `Math.random` wherever there was no `window.crypto` (Node, for example), and the wagmi adapter wherever there was no global `crypto` (Node 18). The nonce is still `0x` + 64 hex digits. A runtime with no secure random source now gets an error instead of a nonce. Outside Node both libraries look that source up when the SDK is loaded, so a polyfill (React Native, for example) has to be installed before the SDK is imported.
+
+### Unchanged
+
+- Without `tokenType`, `buildPaymentRequirements` returns what 2.117.0 returned on every chain: the default resolves to each chain's `usdc` entry (same address, decimals and USD peg), so a chain whose `usdc` entry is not USD-pegged (XRPL's native XRP) is still refused.
+
+## [2.117.0] - 2026-11-30
+
+### Added
+
+- `canonicalEscrowSalt(salt, field?)`, exported from `uvd-x402-sdk`: the escrow `PaymentInfo.salt` in its one form, `0x` + 64 lowercase hex digits, the `bytes32` x402-rs reads (`FixedBytes<32>`). It reads a bigint from 0 to 2**256 - 1, a safe integer `>= 0`, 1 to 32 bytes (big-endian) and a hex string that starts with `0x` (or `0X`), of 1 to 64 digits in any case; a short or odd one is left-padded (`0x5eedc0de` becomes `0x` + 56 zeros + `5eedc0de`), the integer the contract and ethers read. It refuses with `INVALID_CONFIG`, naming the field: any string with no `0x`, with hex letters or not (`"12345"` is one integer in decimal and another in hex, and whether a random salt happens to be written with only decimal digits is chance, so it never guesses; same rule as the Python SDK), more than 32 bytes (over 64 hex digits, leading zeros included; more than 32 bytes; a bigint of 2**256 or more), a number past 2**53 - 1 (`JSON.parse` already rounded it), a string with whitespace around it (never trimmed: the strictest rule, which can be relaxed later without breaking anyone), and an empty (`""`, `"0x"`, no bytes), negative, fractional or non-hex value or any other type. These edges were decided by c0der for both SDKs, so the Python SDK's twin (row 1 of the same inventory) reads a salt exactly the same way; the one difference is the integer type, a JavaScript number being exact only up to 2**53 - 1 (a bigint up to 2**256 - 1) where a Python `int` takes up to 2**256 - 1.
+
+### Changed
+
+- **[money]** Every reader of the escrow salt in this SDK goes through `canonicalEscrowSalt`: `computeEscrowNonce`, the lifecycle order (`buildLifecycleTypedData`, `buildLifecycleAuth`), and `AdvancedEscrowClient` (the ERC-3009 nonce of `authorize` and `charge`, the PaymentInfo tuple of `release`, `refundInEscrow`, `charge` and `refundPostEscrow`, and the `paymentInfo.salt` of the `/settle` bodies of `authorize`, `releaseViaFacilitator` and `refundViaFacilitator` and of the `/escrow/state` body). Measured on 2.116.0 with the same inputs: `"12345"` gave two nonces for one escrow, the one of `0x12345` in `computeEscrowNonce` and the one of `0x3039` in `AdvancedEscrowClient` (ethers reads it as decimal), while the lifecycle order signed 74565; and `AdvancedEscrowClient` sent a salt given as a number as a JSON number, and a short or odd hex as given, which x402-rs rejects (`invalid type: integer`, `invalid string length`, `odd number of digits`), so the release, the refund or the state query of that escrow never went out. Row 8 of 8 of c0der's uint/salt inventory (2026-11-30); the Python SDK's twin is row 1.
+
+### Changed for inputs no producer of this SDK emits
+
+- A `0x` salt of more than 64 hex digits is refused even when the extra ones are leading zeros (`0x00` + 64 digits). Before, `computeEscrowNonce` and `AdvancedEscrowClient` read it as the same integer as its 64-digit form; the lifecycle order already refused it.
+- A salt error repeats only the first 8 characters of the refused string and its length (`"c0ffeec0…" (64 characters)`), and the first 8 digits of a huge bigint: 64 hex digits with no `0x` is also what a private key looks like, and the error reaches `result.error` and logs. Same as the Python SDK's twin.
+- A salt string with whitespace around it is refused (`" 0xabc"`, `"0xabc "`, a trailing newline). Before, the lifecycle order trimmed it; `AdvancedEscrowClient` read it through ethers, which skips it, and sent it untrimmed on the facilitator bodies; `computeEscrowNonce` read trailing whitespace and threw a bare `SyntaxError` (not an `X402Error`) on leading whitespace.
+- A salt string with no `0x` is refused, with hex letters or not, by `computeEscrowNonce`, the lifecycle order, every method of `AdvancedEscrowClient` and `buildPaymentInfo(…, salt)`. Before, `computeEscrowNonce` and the lifecycle order read it as hex; `AdvancedEscrowClient` read `"12345"` as decimal and `"0b101"` as binary (ethers), failed in ethers on one with hex letters (`"abab…"`), and sent it as given on `releaseViaFacilitator`, `refundViaFacilitator` and `/escrow/state`, where x402-rs reads a 64-digit one as hex. Every salt this SDK mints (`buildPaymentInfo`, `buildEscrowPreAuth`) was and is `0x` + 64 lowercase hex, and the escrow vectors stored without `0x` (`escrow-preauth.vectors.json`, for Execution Market's secret scanner) are re-prefixed on load by every suite that mirrors them, Execution Market's dashboard and em-mobile included.
+- `AdvancedEscrowClient.buildPaymentInfo(…, salt)` returns the salt it is given in canonical form, and `authorize()` hands back `paymentInfo` and `salt` canonical. A caller that passed `0x5eedc0de` gets the 64-digit form: the same integer, so the same nonce and the same calldata; only the string changes. Before, both echoed the form they were given. The caller's object is not modified.
+- `computeEscrowNonce` accepts the salt as a bigint, a safe integer or bytes, read as that integer (12345 hashes as `0x3039`). Before, it refused them, because the Python SDK read `str(salt)` as hex (12345 as `0x12345`); its row 1 moves it to this same criterion. This is at runtime: the TypeScript type of `EscrowPaymentInfo.salt` and `AdvancedPaymentInfo.salt` stays `string`, the wire form (a bigint or bytes there needs a cast).
+- A salt given as a number past 2**53 - 1 is still refused naming `Number.MAX_SAFE_INTEGER`; its message now says to send the salt as a 0x-hex string (or a bigint), no longer "decimal or 0x-hex strings".
+
+### Unchanged
+
+- Every digest and nonce of a salt that already was canonical. Pinned in `src/escrow-salt.test.ts`: the lifecycle vector's digest (`lifecycle-auth.vectors.json`), the Python SDK's digest for the real 32-byte salt `0xab…ab`, and the pre-auth golden vector's nonce (`escrow-preauth.vectors.json`), each in every accepted form of its salt. In `src/fixtures/escrow-operator-snapshot.json` (recorded at 2.98.0) every calldata, destination and signed nonce is the recorded one; only the 12 `salt` strings of the `authorize` sections moved from `0x5eedc0de` to its 64-digit form.
+- The lifecycle order still signs the salt as a decimal `uint256` in its message: that is the signed struct, not the wire, and `wallet.signTypedData` / OWS read it there by its declared type.
+- The batch-settlement `ChannelConfig.salt` and deposit salt (`uvd-x402-sdk/batch-settlement`) and the NEAR Arras salt are other structs and keep their readers.
+
+## [2.116.0] - 2026-11-13
+
+### Added
+
+- NEAR ERC-8004: the verifier of Arras v2. `NEAR_ERC8004_ESCROW_VERIFIERS['near:mainnet']['v2.arras-escrow.near']` is `payment-proof.arras-escrow.near` (before, `null`): keyless on mainnet since 2026-11-13, its `get_config` reads `v2.arras-escrow.near` with the same fields and gas as v1's verifier. So `nearErc8004Verifier('near:mainnet', 'v2.arras-escrow.near')` returns it, and `give_feedback_with_proof`, `getConfig(verifier)` / `getVerifierConfig(verifier)`, `verify_feedback_proof` (with a config that reads v2), the views that take a `verifier` (`get_verified_summary`, `list_verified_feedback`, `get_proof_feedback`, `is_proof_pending`) and `parseNearErc8004GiveFeedbackOutcome` accept it. Its `get_config` is still bound to the account it came from: `payment-proof.arras-escrow.near` answering another escrow, or v1's verifier answering v2's, is refused. Testnet is unchanged.
+- An optional `escrow` for the payment-proof calls: the Arras escrow the proof's payment was made in. `buildNearErc8004GiveFeedbackWithProof`, `buildNearErc8004VerifyFeedbackProof`, `buildNearErc8004Transaction` and `signNearErc8004Transaction` refuse, before the signer is reached, a call that does not go through that escrow's verifier (`Verifier is not the one of the payment's escrow`): for `give_feedback_with_proof` its `verifier` argument, for `verify_feedback_proof` the verifier of its quoted config. That is the crossed rating, a v1 payment through v2's verifier or the other way around: the other verifier normally answers `E12` (it does not know the payment), the outcome is `rejected` with `VerifierFailed`, the registry records no feedback and returns the deposit, and nothing says the verifier was the wrong one. An escrow that is not registered, or has no verifier, is refused as `nearErc8004Verifier` refuses it; `escrow` on any other call is refused; it is never sent on chain. `buildNearErc8004Transaction` reads `escrow` from the options object as the wrappers and the signer do, also from its prototype or an accessor. Without it, the calls accept any verifier of the network, as before.
+- `ERC8004_ARV_E16`, the code v2's verifier adds (money released by a dispute that expired in the receiver's favour is not a proof), needed no parser change: through `give_feedback_with_proof` a rating it refuses is a `rejected` outcome with `VerifierFailed`, like every failed proof (the SDK does not tell the verifier's codes apart there; the code stays in the verifier's receipt), and a transaction failure carrying it would be `failed` with code `ERC8004_ARV_E16`, as the parser reads any two-digit `ERC8004_ARV_` code. Tests pin both readings.
+
+### Unchanged
+
+- Arras v1: its row, `NEAR_ERC8004_CONTRACTS` (one verifier per network, v1's) and every descriptor built without `escrow`. With `escrow`, a correct pair builds the same descriptor as without it.
+- `src/providers/near/vectors/near-erc8004.json`, the fixture shared byte for byte with the Python SDK: recording a v2 view needs `scripts/record-near-erc8004-vectors.mjs --record` against mainnet. The v2 `get_config` and smoke-test payment the tests use are constants of `erc8004-v2-verifier.test.ts`.
+
+## [2.115.0] - 2026-11-11
+
+### Added
+
+- Arras v2 operator ticket on `uvd-x402-sdk/near`: `signOperatorTicket` builds `borsh("arras:v2:operator_ticket", contract, subject, expiry)` byte for byte as arras `contracts/escrow-v2/src/ticket.rs` and signs it with an injected Ed25519 signer (a key in memory through `createNearLocalSigner`, or an external `{ publicKey, sign(message) }`); no key is read from a file or the environment. It refuses a ticket already expired at `now` before signing and returns `{expiry, sig}`. `checkOperatorTicket` answers as the contract's `check_ticket` for a well-formed ticket (`null`, `E53_TICKET_INVALIDO`, `E54_TICKET_VENCIDO`; a malformed ticket is E53 here and E03 in the contract), `verifyOperatorTicket` is its boolean, and `operatorTicketMessage`, `decodeOperatorTicketSig`, `canonicalOperatorTicket` and `parseTicketPubkey` expose the pieces.
+- The Arras v2 authorize msg: `EscrowMsgParams` takes the optional `dispute_deadline` (refused outside `release_deadline <= dispute_deadline <= reclaim_after`, the contract's E67 and E11) and `operator_ticket`. `buildEscrowMsg` writes them after the v1 keys, in that order and only when present; neither enters the payment ID.
+- `v2.arras-escrow.near` joins `NEAR_ESCROW_CONTRACTS` on mainnet, after v1, and the new `NEAR_ESCROW_V2_CONTRACTS` lists it: a msg with a v2 field is signed only toward a v2 contract (v1 answers E03). Lifecycle signing and `buildArrasStorageDeposit` accept it with the same methods and arguments as v1. Testnet registers no v2 contract.
+- NEAR ERC-8004, one verifier per escrow: `NEAR_ERC8004_ESCROW_VERIFIERS` maps each registered Arras escrow to the verifier that rates its payments (`v1.arras-escrow.near` to `erc8004-verifier.arras-escrow.near`, `arras-v1b-1101.testnet` to `erc8004-verifier.arras-dev.testnet`), and `nearErc8004Verifier(network, escrow)` returns it: rate a task with the verifier of the escrow it was paid in. `v2.arras-escrow.near` has no verifier yet (`null`), so `nearErc8004Verifier` throws for it and the SDK hands out no verifier for v2 payments. `give_feedback_with_proof`, the views that take a `verifier` and the feedback outcome parser accept any verifier of that table (they cannot see which escrow a proof was paid in: the caller picks the verifier). `getConfig(verifier?)` and `getVerifierConfig(verifier?)` read the `get_config` of the verifier asked for (default: `NEAR_ERC8004_CONTRACTS[network].verifier`), refuse any other account before RPC and bind the snapshot to that verifier's escrow; `verify_feedback_proof` goes to the verifier of the escrow its quoted config reads. Filling the v2 row, once its verifier is deployed, turns all of that on for v2. Same table and helper names as the Python SDK (`NEAR_ERC8004_ESCROW_VERIFIERS`, `near_erc8004_verifier`).
+- `src/providers/near/vectors/arras-v2.json`: arras `9f8332f` `docs/vectores.json` byte for byte (sha256 and git blob pinned). The tests reproduce T-1 and T-2 (message, signature with the vector key, OpenSSL verification), the three canonical v2 msgs and VB-1, and refuse expired tickets and tickets of another contract, subject, expiry or key.
+
+### Changed
+
+- `buildEscrowMsg` writes `dispute_deadline` and `operator_ticket` when the object it gets carries them (before, it ignored any key outside the v1 msg), and reads the object's own properties once: a msg object with those keys, or with its fields on a prototype, now gives a v2 msg or an error instead of a v1 msg. Both fail closed: v1 and the facilitator refuse a v2 msg.
+- `NearErc8004Client.getConfig` and `getVerifierConfig` take an optional verifier account and refuse any value outside `NEAR_ERC8004_ESCROW_VERIFIERS`. Called without arguments they read the same account as before; passed as a callback that forwards an argument (for example a query context), they now throw instead of ignoring it.
+
+### Unchanged
+
+- Arras v1: every v1 msg, payment ID, signed authorization, lifecycle delegate and storage transaction is the same byte for byte (`escrow-v1-bytes.test.ts` pins their digest, recorded on 2.114.0).
+
+## [2.114.0] - 2026-11-06
+
+### Added
+
+- Escrow on Robinhood Chain (chain 4663), with Paxos USDG. `buildEscrowPreAuth` signs a Robinhood config under `network: 'robinhood'` or `'eip155:4663'`: the four tables it reads gain one row each. `ESCROW_CONTRACTS[4663]` is the x402r canonical escrow with Arc's addresses (AuthCaptureEscrow `0xBdEA0D1bcC5966192B070Fdf62aB4EF5b4420cff`, token collector `0x0E3dF9510de65469C4518D7843919c0b8C7A7757`, ProtocolFeeConfig `0xBe2d24614F339a1eB103A399F93AA2a39Ca815Bc`, RefundRequestFactory `0xe971C674fD5c3462023f3F891dF6289DFbC9CEFC`, operator `0x0258472A1410Ac3Ad720f1BC83f22B3c0af1Fd9D`) and USDG `0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168`, read from the chain registry. `ESCROW_OPERATORS[4663]` is Execution Market's operator, the same address; `ESCROW_MAX_FEE_BPS[4663]` is 1800; `VERIFIED_USDC_DOMAINS[4663]` is USDG's domain, `Global Dollar` / `1`. The addresses were crossed against this SDK's Arc row, Execution Market's on-chain measurement (`docs/handoffs/robinhood-deployed-evidence/reads.json`) and x402-rs (`src/payment_operator/addresses.rs`).
+- `AdvancedEscrowClient` on chain 4663: `ESCROW_OPERATOR_GENERATION[4663]` is `'v3'` (`release` sends `capture`, `refundInEscrow` sends `void`, `charge` refuses), and `authorize` signs under USDG's domain. `USDC_DOMAIN_NAME[4663]` is `Global Dollar`, and the new `USDC_DOMAIN_VERSION` holds the domain version of a chain whose token is not version `'2'`: today only 4663 (`'1'`). Every other chain signs `'2'` as before.
+- Robinhood testnet (46630) has no escrow: Execution Market's operator has no code there. `buildEscrowPreAuth` refuses it with the error of any chain without rows, and a test pins it.
+- No other network changed: each table only gains its 4663 row, and `src/fixtures/escrow-operator-snapshot.json` (recorded at 2.98.0, never re-recorded) still matches byte for byte.
+
+## [2.113.0] - 2026-11-05
+
+### Added
+
+- ERC-8004 registries for Robinhood Chain (`robinhood`, chain 4663) and Robinhood testnet (`robinhood-testnet`, chain 46630). Both networks include the confirmed identity, reputation and validation registries.
+- `Erc8004Client` accepts CAIP-2 aliases for every registered EVM network, including `eip155:4663` and `eip155:46630`, for the same lookups and facilitator requests. Offline tests pin the addresses, aliases and request routing. Neither network enables relayed feedback or x402r escrow.
+- The public `CAIP2_IDENTIFIERS` table now includes `ethereum-sepolia`, `base-sepolia`, `polygon-amoy`, `arbitrum-sepolia`, `optimism-sepolia`, `celo-sepolia` and `avalanche-fuji`. `CAIP2_TO_CHAIN`, `chainToCAIP2`, `caip2ToChain` and `parseNetworkIdentifier` recognize these seven testnets; this adds no payment-chain configurations.
+
+### Fixed
+
+- `Erc8004Network` enumerates the exact 23 registered EVM CAIP-2 aliases as string literals, matching runtime lookups and the Python SDK snapshot; unregistered or noncanonical numeric identifiers are rejected by the type.
+- ERC-8004 availability and contract lookups reject inherited object keys such as `constructor` and `toString`.
+
+## [2.112.0] - 2026-11-04
+
+### Added
+
+- NEAR ERC-8004 helpers on `uvd-x402-sdk/near`: immutable mainnet/testnet identity, reputation and Arras verifier targets; configuration-driven storage budgets with SDK ceilings; wallet-selector builders and locally verified transaction signing.
+- Typed injectable views, strict successful-receipt events and register/feedback outcome parsers, including payment-backed feedback and verified summaries. The previous Arras registry API remains unchanged; Validation Registry is not exposed.
+- Twenty recorded public views and six historical transaction outcomes shared byte-for-byte with the Python SDK, a read-only recorder, offline boundary tests, guard mutations, and an Execution Market integration guide in `docs/near-erc8004.md`.
+
+## [2.111.0] - 2026-11-03
+
+### Added
+
+- Arras registry v1 helpers on `uvd-x402-sdk/near`: offline wallet-selector builders, normal NEAR transaction signing, injectable typed views, feedback outcome codes and strict NEP-297 events. Mainnet targets `registry.arras-escrow.near` with `v1.arras-escrow.near`; testnet has no registered target.
+- Exact registry validation, deterministic reputation summaries by escrow/operator, and safe display helpers. Includes fixed argument/signature/event vectors, offline boundary tests, a mutation runner, and integration documentation in `docs/near-registry.md`.
+
+### Fixed
+
+- Registry update accepts deposits from 1 yoctoNEAR (default REGISTER_DEPOSIT), validating E06 before URI/metadata. All nine views reject promises for invalid inputs. E17 now denotes only the feedback 60 TGas minimum; other gas bounds use SDK errors.
+- `parseRegistryReceiptEvents` filters RPC receipt events by the selected network's registered executor AND successful execution status (`SuccessValue` or `SuccessReceiptId` strings). Failed, unknown, missing or malformed statuses discard the whole receipt, including logs emitted before a failure. Raw-log parsing requires callers to authenticate the executor and check execution success first. CI also compares registry vector bytes with the Python SDK.
+
+## [2.110.0] - 2026-11-03
+
+### Added
+
+- Register `v1.arras-escrow.near` for Arras v1 escrow on `near:mainnet`, enabling offline authorization and lifecycle signing. Mainnet v2 remains unregistered; testnet keeps `arras-v1b-1101.testnet`.
+
+### Fixed
+
+- `buildArrasStorageDeposit` now checks the selected network's `NEAR_ESCROW_CONTRACTS` registry before building a payer-funded transaction. Unregistered and cross-network targets are refused, including `v2.arras-escrow.near`.
+
+## [2.109.0] - 2026-11-02
+
+### Added
+
+- Offline NEAR golden-flow helpers on `uvd-x402-sdk/near`: local-key `signExactNearDelegate` (one USDC `ft_transfer`, one yocto, at most 30 TGas), and NEP-413 `signNep413` with exact Borsh preimage support and refusal of `intents.near` recipients. Exact and escrow share the NEP-366 serializer.
+- `parseArrasEvents`: typed Arras v1 NEP-297 batches for all eleven contract events, including failed withdrawals and administrative updates. Foreign, malformed and unknown-version logs are skipped; atomic amounts and timestamps stay decimal strings.
+- `buildArrasStorageDeposit` and `buildUsdcStorageDeposit`: unsigned payer-funded NEP-145 transactions. Arras retains the surplus for payment storage (0.05 NEAR default); USDC requests registration only (0.00125 NEAR default). Callers can supply the live queried deposit and explicit Arras deployment.
+- Shared fixed vectors for the official NEP-413 example, independent Unicode/optional callback checks, exact delegates and constructed Rust events, plus an offline TS/Python conformance runner.
+
+### Fixed
+
+- O-258: wait for npm registry propagation with increasing retries over about five minutes, including transient network failures. The tag job allows ten minutes for registry polling and GitHub API work; a tag still requires the published version and matching `gitHead`.
+
+## [2.108.0] - 2026-11-02
+
+### Added
+
+- Arras v1 escrow on `uvd-x402-sdk/near`: `buildEscrowMsg`, `paymentIdPreimage`, `computePaymentId`, local Ed25519 signing with `createNearLocalSigner` and `signEscrowAuthorization`, and zero-deposit `release`, `refund`, `reclaim`, `withdraw`, `withdrawFor` delegates. Authorization validates one `ft_transfer_call`, native USDC for the selected CAIP-2 NEAR network, one yocto and 38..100 TGas. Lifecycle methods use the facilitator's individual gas bounds. Signing is offline; nonce and height are supplied by the caller.
+- `NEAR_ESCROW_CONTRACTS`: frozen per-network registry of the Arras deployments the SDK signs for (`near:testnet`: `arras-v1b-1101.testnet`; `near:mainnet`: none until the mainnet contract ships in a release). Authorization and every lifecycle call refuse any other `escrowContract` before the signer runs, so a server cannot point a relayable signed delegate at its own account. Also refused before signing: `nonce >= maxBlockHeight * 10^6`, which NEAR always rejects (`DelegateActionNonceTooLarge`).
+- Frozen Arras Rust vectors, independent OpenSSL signature checks, and negative tests for action count, receivers, deposits, gas (pinned to the facilitator's literal limits for the authorization and all five lifecycle methods), extra lifecycle arguments, exact integers and key formats. `AuthorizeFromBudget` is an interface for v2; no budget signing format is invented. See `docs/near-escrow.md` and `examples/near-escrow-agent.mjs`.
+
 ## [2.107.0] - 2026-10-30
 
 ### Added

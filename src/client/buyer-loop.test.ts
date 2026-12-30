@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { X402Client } from './X402Client';
 import { decodeX402Header } from '../utils/x402';
-import { X402Error } from '../types';
+import { X402Error, type X402PaymentOffer } from '../types';
 
 /**
  * The buyer loop: `X402Client.fetch()`.
@@ -369,6 +369,269 @@ describe('X402Client.fetch - choosing among offers', () => {
     await expect(
       client.fetch('https://api.example.com/data', { fetchImpl: impl })
     ).rejects.toMatchObject({ code: 'CHAIN_NOT_SUPPORTED' });
+  });
+});
+
+describe('X402Client.fetch - an offer on a network this SDK does not know', () => {
+  const BASE_OFFER = {
+    scheme: 'exact',
+    network: 'base',
+    maxAmountRequired: '10000', // 0.01 USDC
+    payTo: PAY_TO,
+    asset: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913',
+  };
+
+  // Names a plain object inherits, a CAIP-2 id built on one, an id no chain
+  // has, and a CAIP-2 testnet id whose name the chain registry does not hold.
+  // Each offer is cheaper than the Base one, so the cheapest pick would land on
+  // it if it were kept.
+  const UNKNOWN = [
+    'constructor',
+    '__proto__',
+    'toString',
+    'hasOwnProperty',
+    'near:constructor',
+    'eip155:999999',
+    'eip155:84532',
+  ];
+
+  it.each(UNKNOWN)('skips an offer on %j and pays the Base offer beside it', async (network) => {
+    const client = await connectedClient();
+    const { impl, calls } = scriptedFetch([
+      jsonResponse(402, {
+        x402Version: 1,
+        accepts: [
+          { scheme: 'exact', network, maxAmountRequired: '1', payTo: PAY_TO },
+          BASE_OFFER,
+        ],
+      }),
+      jsonResponse(200, { data: 'paid' }),
+    ]);
+
+    const res = await client.fetch('https://api.example.com/data', {
+      maxAmount: '1.00',
+      fetchImpl: impl,
+    });
+
+    expect(res.status).toBe(200);
+    const payload = paidPayload(calls);
+    expect(payload.network).toBe('base');
+    expect(payload.payload.authorization.value).toBe('10000');
+  });
+
+  it('hands select() only the offers on known networks', async () => {
+    const client = await connectedClient();
+    const { impl, calls } = scriptedFetch([
+      jsonResponse(402, {
+        x402Version: 1,
+        accepts: [
+          { scheme: 'exact', network: 'constructor', maxAmountRequired: '1', payTo: PAY_TO },
+          { scheme: 'exact', network: 'eip155:999999', maxAmountRequired: '1', payTo: PAY_TO },
+          BASE_OFFER,
+        ],
+      }),
+      jsonResponse(200, { data: 'paid' }),
+    ]);
+    const seen: Array<string | null> = [];
+
+    await client.fetch('https://api.example.com/data', {
+      maxAmount: '1.00',
+      select: (offers) => {
+        seen.push(...offers.map((o) => o.chainName));
+        return offers[0];
+      },
+      fetchImpl: impl,
+    });
+
+    expect(seen).toEqual(['base']);
+    expect(paidPayload(calls).network).toBe('base');
+  });
+
+  it.each([
+    'example:base',
+    'eip155:base',
+    'eip155:08453',
+    'HEDERA:MAINNET',
+  ])('filters %j from a v2 challenge before selecting and paying the canonical Base offer', async (network) => {
+    const client = await connectedClient();
+    const baseOffer = {
+      scheme: 'exact',
+      network: 'eip155:8453',
+      amount: '10000',
+      payTo: PAY_TO,
+      asset: BASE_OFFER.asset,
+    };
+    const { impl, calls } = scriptedFetch([
+      jsonResponse(402, {
+        x402Version: 2,
+        accepts: [{ ...baseOffer, network, amount: '1' }, baseOffer],
+      }),
+      jsonResponse(200, { data: 'paid' }),
+    ]);
+    const select = vi.fn((offers: X402PaymentOffer[]) => offers[0]);
+
+    const response = await client.fetch('https://api.example.com/data', { fetchImpl: impl, select });
+
+    expect(response.status).toBe(200);
+    expect(select).toHaveBeenCalledTimes(1);
+    expect(select).toHaveBeenCalledWith([
+      expect.objectContaining({ network: 'eip155:8453', chainName: 'base', amount: '10000' }),
+    ]);
+    const payload = paidPayload(calls);
+    expect(payload.x402Version).toBe(2);
+    expect(payload.network).toBe('eip155:8453');
+    expect(payload.payload.authorization).toMatchObject({ value: '10000', to: PAY_TO });
+  });
+
+  it('pays a v2 offer with an uppercase flat chain alias', async () => {
+    const client = await connectedClient();
+    const { impl, calls } = scriptedFetch([
+      jsonResponse(402, {
+        x402Version: 2,
+        accepts: [{ scheme: 'exact', network: 'SKALE', amount: '10000', payTo: PAY_TO }],
+      }),
+      jsonResponse(200, { data: 'paid' }),
+    ]);
+
+    const response = await client.fetch('https://api.example.com/data', { fetchImpl: impl });
+
+    expect(response.status).toBe(200);
+    const payload = paidPayload(calls);
+    expect(payload.network).toBe('eip155:1187947933');
+    expect(payload.payload.authorization.value).toBe('10000');
+  });
+
+  // Every registered chain outside EVM, by its canonical CAIP-2 identifier. The
+  // Base and alias rows above are all EVM: a check that only accepted `eip155:`
+  // identifiers would skip each of these as an unknown network and still pass
+  // them. Stellar reads USDC at 7 decimals, so the scale is checked per chain.
+  // `select` declines after checking the offer, because the wallet connected
+  // here signs EVM only.
+  it.each([
+    ['hedera:mainnet', 'hedera:mainnet', 6],
+    ['hedera:testnet', 'hedera:testnet', 6],
+    ['solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp', 'solana', 6],
+    ['svm:fogo', 'fogo', 6],
+    ['stellar:pubnet', 'stellar', 7],
+    ['near:mainnet', 'near', 6],
+    ['algorand:mainnet', 'algorand', 6],
+    ['algorand:testnet', 'algorand-testnet', 6],
+    ['sui:mainnet', 'sui', 6],
+    ['sui:testnet', 'sui-testnet', 6],
+  ] as const)(
+    'hands select() the v2 offer on %s as usable: chain %s, %i decimals',
+    async (network, chainName, decimals) => {
+      const client = await connectedClient();
+      const { impl, calls } = scriptedFetch([
+        jsonResponse(402, {
+          x402Version: 2,
+          accepts: [{ scheme: 'exact', network, amount: '1234567', payTo: PAY_TO }],
+        }),
+      ]);
+      const select = vi.fn((_offers: X402PaymentOffer[]): X402PaymentOffer | undefined => undefined);
+
+      await expect(
+        client.fetch('https://api.example.com/data', { fetchImpl: impl, select })
+      ).rejects.toMatchObject({
+        code: 'NO_ACCEPTABLE_PAYMENT',
+        message: 'No payment option selected for the 402 challenge',
+      });
+
+      expect(select).toHaveBeenCalledTimes(1);
+      expect(select.mock.calls[0][0]).toEqual([
+        expect.objectContaining({ network, chainName, amount: '1234567', decimals, payTo: PAY_TO }),
+      ]);
+      // The probe was the only call: nothing was signed or sent.
+      expect(calls).toHaveLength(1);
+    }
+  );
+
+  it('reports the original CAIP-2 identifier for an unregistered testnet', async () => {
+    const client = await connectedClient();
+    const network = 'eip155:84532';
+    const { impl, calls } = scriptedFetch([
+      jsonResponse(402, {
+        x402Version: 2,
+        accepts: [{ scheme: 'exact', network, amount: '1', payTo: PAY_TO }],
+      }),
+    ]);
+
+    await expect(
+      client.fetch('https://api.example.com/data', { fetchImpl: impl })
+    ).rejects.toMatchObject({
+      code: 'CHAIN_NOT_SUPPORTED',
+      message: expect.stringContaining(network),
+      details: { networks: [network] },
+    });
+    expect(calls).toHaveLength(1);
+  });
+
+  it('throws CHAIN_NOT_SUPPORTED naming every unknown network when no other offer is left', async () => {
+    const client = await connectedClient();
+    const { impl, calls } = scriptedFetch([
+      jsonResponse(402, {
+        x402Version: 2,
+        accepts: [
+          { scheme: 'exact', network: '__proto__', amount: '1', payTo: PAY_TO },
+          { scheme: 'exact', network: 'eip155:999999', amount: '1', payTo: PAY_TO },
+        ],
+      }),
+    ]);
+
+    const error = await client
+      .fetch('https://api.example.com/data', { fetchImpl: impl })
+      .catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(X402Error);
+    expect(error).toMatchObject({
+      code: 'CHAIN_NOT_SUPPORTED',
+      details: { networks: ['__proto__', 'eip155:999999'] },
+    });
+    // Nothing was signed: the probe was the only call.
+    expect(calls).toHaveLength(1);
+  });
+
+  it('reports the unknown network before applying maxAmount to it', async () => {
+    const client = await connectedClient();
+    const { impl, calls } = scriptedFetch([
+      jsonResponse(402, {
+        x402Version: 1,
+        accepts: [
+          { scheme: 'exact', network: 'eip155:999999', maxAmountRequired: '5000000', payTo: PAY_TO },
+        ],
+      }),
+    ]);
+
+    await expect(
+      client.fetch('https://api.example.com/data', { maxAmount: '0.01', fetchImpl: impl })
+    ).rejects.toMatchObject({ code: 'CHAIN_NOT_SUPPORTED' });
+    expect(calls).toHaveLength(1);
+  });
+
+  it('carries the unreadable schemes and inexact amounts of the other offers in details', async () => {
+    const client = await connectedClient();
+    const { impl, calls } = scriptedFetch([
+      jsonResponse(402, {
+        x402Version: 2,
+        accepts: [
+          { scheme: 'exact', network: 'eip155:999999', amount: '1', payTo: PAY_TO },
+          { scheme: 'upto', network: 'eip155:8453', amount: '1000', payTo: PAY_TO },
+          // A JSON number past 2**53 - 1: rounded on the way in, so unreadable.
+          { scheme: 'exact', network: 'eip155:8453', amount: 2 ** 60, payTo: PAY_TO },
+        ],
+      }),
+    ]);
+
+    const error = await client
+      .fetch('https://api.example.com/data', { fetchImpl: impl })
+      .catch((e: unknown) => e);
+
+    expect(error).toMatchObject({
+      code: 'CHAIN_NOT_SUPPORTED',
+      details: { networks: ['eip155:999999'], unreadable: ['upto', 'exact'] },
+    });
+    expect((error as X402Error & { details: { inexactAmounts: string[] } }).details.inexactAmounts).toHaveLength(1);
+    expect(calls).toHaveLength(1);
   });
 });
 

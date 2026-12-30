@@ -71,12 +71,14 @@ import { buildHederaRequirements, type HederaNetwork } from '../providers/hedera
  */
 
 import type {
+  TokenType,
   X402Header,
   X402PayloadData,
   X402Version,
 } from '../types';
 import { decodeX402Header, chainToCAIP2, encodeBase64Json, parseNetworkIdentifier } from '../utils';
 import { toAtomicUnits } from '../utils/amount';
+import { canonicalEscrowSalt } from '../utils/salt';
 import { assertTypedDataIntegersExact, toUint } from '../utils/uint';
 import {
   REVIEW_WINDOW_SEC,
@@ -93,8 +95,8 @@ import type {
   LifecycleSigner,
 } from '../lifecycle-auth';
 import { X402Error } from '../types';
-import { getChainByName, isUsdPegged, usdConversionError } from '../chains';
-import { arcUsdc, ESCROW_CONTRACTS } from '../escrow-contracts';
+import { getChainByName, getTokenConfig, isUsdPegged, usdConversionError } from '../chains';
+import { arcUsdc, ESCROW_CONTRACTS, robinhoodUsdg } from '../escrow-contracts';
 import {
   AUTHORIZATION_ALREADY_SETTLED,
   AUTHORIZATION_IN_FLIGHT,
@@ -106,8 +108,13 @@ import {
   isReplayableLeaseReason,
   facilitatorFetch,
   failureFields,
+  isPaymentReconciliationCode,
+  paymentReconciliationFields,
   parseFacilitatorErrorBody,
   readFacilitatorError,
+  readSettlementErrorReason,
+  settlementErrorReason,
+  stripSettlementReference,
 } from './facilitator-error';
 import type { FacilitatorErrorInfo, FacilitatorFailureFields } from './facilitator-error';
 import { bindStackKey, stackKeyFetch, stackKeyFetcher } from './stack-key';
@@ -306,6 +313,8 @@ export interface PaymentRequirementsOptions {
   resource: string;
   /** Chain name (e.g., "base") */
   chainName?: string;
+  /** Token type from the chain registry (default: "usdc") */
+  tokenType?: TokenType;
   /** Description of the resource */
   description?: string;
   /** MIME type of the resource */
@@ -584,6 +593,7 @@ export function buildPaymentRequirements(
     recipient,
     resource,
     chainName = 'base',
+    tokenType = 'usdc',
     description = 'Payment for resource access',
     mimeType = 'application/json',
     timeoutSeconds = 300,
@@ -597,8 +607,20 @@ export function buildPaymentRequirements(
 
   if (chain.networkType === 'hedera') {
     if (options.x402Version !== 2) throw new Error('Native Hedera supports only x402 v2');
+    // buildHederaRequirements always names native USDC as the asset, so any other
+    // tokenType would only change the decimals the amount is scaled by. Refused
+    // before the registry lookup, in the same order as the Python SDK's Hedera client.
+    if (tokenType !== 'usdc') throw new Error('Hedera payments support native USDC only; HBAR is for network fees');
+  }
+
+  const token = getTokenConfig(chain.name, tokenType);
+  if (!token) {
+    throw new Error(`Token ${tokenType} is not supported on ${chainName}`);
+  }
+
+  if (chain.networkType === 'hedera') {
     const native = buildHederaRequirements({ network: chain.name as HederaNetwork,
-      payTo: recipient, amountAtomic: parseUnits(amount, 6).toString(),
+      payTo: recipient, amountAtomic: parseUnits(amount, token.decimals).toString(),
       maxTimeoutSeconds: Math.min(options.timeoutSeconds ?? 180, 180) });
     return { scheme: 'exact', network: native.network, asset: native.asset,
       maxAmountRequired: native.amount, payTo: recipient, resource, description, mimeType,
@@ -612,11 +634,12 @@ export function buildPaymentRequirements(
   // asset it silently prices the call in that asset instead: XRPL registers
   // native XRP under the `usdc` key, so `"10.00"` used to bill 10 XRP. Refusing
   // is the only honest answer -- the SDK has no rate and inventing one would
-  // charge a number nobody agreed to.
-  if (!isUsdPegged(chain.usdc)) {
-    throw new Error(usdConversionError(chain.name, chain.usdc));
+  // charge a number nobody agreed to. EURC is accepted only when explicitly
+  // named via `tokenType: 'eurc'`, matching `generatePaymentOptions`.
+  if (!isUsdPegged(token) && tokenType !== 'eurc') {
+    throw new Error(usdConversionError(chain.name, token));
   }
-  const atomicAmount = toAtomicUnits(amount, chain.usdc.decimals).toString();
+  const atomicAmount = toAtomicUnits(amount, token.decimals).toString();
 
   // Use CAIP-2 for v2, chain name for v1
   const network = x402Version === 2 ? chainToCAIP2(chainName) : chainName;
@@ -630,7 +653,7 @@ export function buildPaymentRequirements(
     mimeType,
     payTo: recipient,
     maxTimeoutSeconds: timeoutSeconds,
-    asset: chain.usdc.address,
+    asset: token.address,
   };
 }
 
@@ -1142,6 +1165,17 @@ function isReplayed(response: { headers?: { get?: (name: string) => string | nul
   }
 }
 
+// Keep the original response available for unbound replays without publishing
+// the additional diagnostic in the response shape.
+const replayWithoutDiagnostic = new WeakMap<SettleResponse, SettleResponse>();
+
+function withSettlementDiagnostic(result: SettleResponse, errorReason: string | undefined, replayed: boolean): SettleResponse {
+  if (errorReason === undefined) return result;
+  const detailed = { ...result, errorReason };
+  if (replayed) replayWithoutDiagnostic.set(detailed, result);
+  return detailed;
+}
+
 /**
  * A replay that the request did not bind is somebody else's purchase.
  *
@@ -1149,24 +1183,66 @@ function isReplayed(response: { headers?: { get?: (name: string) => string | nul
  * such a call cannot have admitted the authorization, so a replay reached it
  * through possession of the payment alone. Answered the way facilitator 2.39.0
  * answers it -- `authorization_already_settled` / `authorization_in_flight` --
- * without the success artefacts a caller could deliver on. The receipt stays.
- * A replayed rejection is still the original rejection and passes unchanged.
+ * without the success artefacts a caller could deliver on. Replayed failures
+ * retain their verdict, with transaction details kept behind the binding.
  */
 function refuseUnboundReplay(result: SettleResponse): SettleResponse {
+  result = replayWithoutDiagnostic.get(result) ?? result;
   if (!result.replayed) return result;
+  if (typeof result.errorReason === 'string') {
+    result = { ...result, errorReason: stripSettlementReference(result.errorReason) };
+  }
+  const reconcile = requiresPaymentReconciliation(result, result.transactionHash);
   const pending = result.receipt?.status === 'pending' || result.receipt?.status === 'unknown'
-    || result.errorCode === 'settlement_in_progress';
-  if (!result.success && !pending) return result;
+    || result.errorCode === 'settlement_in_progress' || reconcile;
+  const receipt = result.receipt;
+  if ([receipt?.diagnosticCode, receipt?.refusalReason].some(code =>
+    typeof code === 'string' && stripSettlementReference(code) !== code
+  )) {
+    // Preserve the signed receipt intact for its original purchase.
+    result = { ...result, receipt: null };
+  }
+  if (!result.success && !pending && result.status === undefined) {
+    const { errorCode, ...failure } = result;
+    // Removing a reference must not turn an opaque diagnostic into a policy code.
+    return errorCode !== undefined && errorCode !== stripSettlementReference(errorCode) ? failure : result;
+  }
   const {
     transactionHash: _tx, proofOfPayment: _proof, paymentId: _id, transaction: _t,
-    retryAfterSeconds, ...rest
+    reason: _reason, retryAfterSeconds, ...rest
   } = result;
   if (result.success) {
     return { ...rest, success: false, error: AUTHORIZATION_ALREADY_SETTLED,
       errorCode: AUTHORIZATION_ALREADY_SETTLED, retryable: false, safeToReplay: false };
   }
+  if (reconcile) {
+    const errorCode = isPaymentReconciliationCode(result.errorCode)
+      ? stripSettlementReference(result.errorCode)
+      : SETTLEMENT_UNCONFIRMED;
+    return { ...rest, receipt: null, error: 'Payment status is unconfirmed', errorCode, retryable: false, safeToReplay: false };
+  }
+  if (result.status !== undefined) {
+    const { errorCode, ...failure } = rest;
+    return {
+      ...failure, receipt: null, error: 'Payment settlement failed', retryAfterSeconds,
+      ...(errorCode === AUTHORIZATION_IN_FLIGHT || errorCode === 'idempotency_key_conflict' ? { errorCode } : {}),
+    };
+  }
   return { ...rest, success: false, error: AUTHORIZATION_IN_FLIGHT, errorCode: AUTHORIZATION_IN_FLIGHT,
     retryable: true, safeToReplay: false, retryAfterSeconds: retryAfterSeconds ?? DEFAULT_RETRY_AFTER_SECONDS };
+}
+
+function reconcileSettleResult(result: SettleResponse, body: unknown, replayed: boolean): SettleResponse {
+  if (result.success) return result;
+  const evidence = paymentReconciliationFields(body, 'settle');
+  if (!evidence) return result;
+  const { transaction, ...fields } = evidence;
+  return {
+    ...result,
+    ...fields,
+    ...(transaction === undefined ? {} : { transactionHash: transaction }),
+    ...(replayed ? { replayed: true } : {}),
+  };
 }
 
 /** Per-call options of {@link FacilitatorClient.verify} and {@link FacilitatorClient.settle}. */
@@ -1180,6 +1256,40 @@ export interface FacilitatorCallOptions {
    * `result.idempotencyKey`.
    */
   idempotencyKey?: string;
+}
+
+// A key generated for both steps of this call cannot bind an earlier purchase.
+const FRESH_VERIFICATION_KEY = Symbol('fresh verification key');
+
+/** Whether this call generates its own key: JavaScript callers may pass null as well as omit it. */
+function generatesIdempotencyKey(options: FacilitatorCallOptions): boolean {
+  return options.idempotencyKey == null;
+}
+
+function createFacilitatorBinding(options: FacilitatorCallOptions) {
+  return {
+    ...options,
+    idempotencyKey: checkIdempotencyKey(options.idempotencyKey ?? createIdempotencyKey()),
+    ...(generatesIdempotencyKey(options) ? { [FRESH_VERIFICATION_KEY]: true } : {}),
+  };
+}
+
+function projectUnboundVerificationReplay(result: VerifyResponse): VerifyResponse {
+  const { isValid, invalidReason, reason, errorCode, payer, network, receipt, idempotencyKey } = result;
+  const projectedCode = typeof errorCode === 'string' ? stripSettlementReference(errorCode) : undefined;
+  const privateReceipt = [receipt?.diagnosticCode, receipt?.refusalReason].some(code =>
+    typeof code === 'string' && stripSettlementReference(code) !== code,
+  );
+  // Use the typed response fields so wire aliases cannot reintroduce the reference in PAYMENT-RESPONSE.
+  return {
+    isValid, payer, network, idempotencyKey,
+    ...carryFailureFields(result),
+    invalidReason: typeof invalidReason === 'string' ? stripSettlementReference(invalidReason) : undefined,
+    reason: typeof reason === 'string' ? stripSettlementReference(reason) : undefined,
+    // Keep reconciliation codes recognizable without promoting an opaque diagnostic to a policy code.
+    errorCode: projectedCode === errorCode || isPaymentReconciliationCode(errorCode) ? projectedCode : undefined,
+    receipt: privateReceipt ? null : receipt,
+  };
 }
 
 /** Headers of a `/verify` or `/settle` call: the payment's binding travels on both. */
@@ -1320,6 +1430,8 @@ export class FacilitatorClient {
     options: FacilitatorCallOptions = {},
   ): Promise<VerifyResponse> {
     const idempotencyKey = checkIdempotencyKey(options.idempotencyKey ?? createIdempotencyKey());
+    const unbound = !options.receiptContext &&
+      (generatesIdempotencyKey(options) || FRESH_VERIFICATION_KEY in options);
     // Not `buildVerifyRequest` any more. That one only speaks v1, so a seller
     // advertising CAIP-2 -- which this SDK's own Hono middleware does by itself
     // -- could not reach the facilitator at all: the body came back 400 with
@@ -1330,6 +1442,9 @@ export class FacilitatorClient {
       resolveEnvelopeVersion(paymentHeader, requirements, this.x402Version)
     );
 
+    let decoded: unknown;
+    let replayed = false;
+    const forBinding = (result: VerifyResponse) => unbound && replayed ? projectUnboundVerificationReplay(result) : result;
     try {
       const { response, error } = await facilitatorFetch(
         `${this.baseUrl}/verify`,
@@ -1341,35 +1456,40 @@ export class FacilitatorClient {
         { timeoutMs: this.timeout, retries: this.retries, fetchImpl: stackKeyFetcher(this) },
       );
 
+      replayed = isReplayed(response);
       if (error) {
         // `isValid: false` is unavoidable -- nothing was validated -- but it is
         // no longer the whole story. A caller that answers 402 on this without
         // reading `retryable` tells the buyer their payment was REFUSED and
         // asks them to sign another one, for a payment the facilitator never
         // looked at. That is the double-charge this field exists to prevent.
-        return {
+        return forBinding({
           isValid: false,
-          invalidReason: error.error,
+          // The legacy HTTP message embeds the raw body, including diagnostics in wire aliases.
+          invalidReason: unbound && replayed ? 'Payment verification failed' : error.error,
           ...failureFields(error),
           receipt: receiptFromErrorBody(error.body),
           idempotencyKey,
-        };
+        });
       }
 
       const result = await response.json();
-      return { ...result, ...admittedVerdict(result), receipt: parseFacilitatorReceipt(result.receipt), idempotencyKey };
+      decoded = result;
+      const verified = { ...result, ...admittedVerdict(result), receipt: parseFacilitatorReceipt(result.receipt), idempotencyKey };
+      return forBinding(result.isValid === false ? { ...verified, ...paymentReconciliationFields(result) } : verified);
     } catch (error) {
       // A thrown error is a transport failure (timeout, DNS, connection reset).
       // No verdict was reached either, so it is retryable for exactly the same
       // reason a 503 is -- and it used to be reported as an invalid payment.
-      return {
+      return forBinding({
         isValid: false,
         invalidReason: error instanceof Error ? error.message : 'Unknown error',
         retryable: true,
         safeToReplay: false,
         retryAfterSeconds: DEFAULT_RETRY_AFTER_SECONDS,
         idempotencyKey,
-      };
+        ...paymentReconciliationFields(decoded),
+      });
     }
   }
 
@@ -1399,7 +1519,7 @@ export class FacilitatorClient {
   ): Promise<SettleResponse> {
     // A fresh key with no purchase context binds nothing an earlier settle
     // could have admitted, so any replay this call receives is unbound.
-    const unbound = options.idempotencyKey === undefined && !options.receiptContext;
+    const unbound = generatesIdempotencyKey(options) && !options.receiptContext;
     const idempotencyKey = checkIdempotencyKey(options.idempotencyKey ?? createIdempotencyKey());
     const body = buildSettleRequestForVersion(
       paymentHeader,
@@ -1408,6 +1528,9 @@ export class FacilitatorClient {
     );
     const settleTimeout = this.getTimeout(requirements.network);
 
+    let decoded: unknown;
+    let replayed = false;
+    let diagnostic: string | undefined;
     try {
       // A `/settle` refusal that the facilitator proved it did not execute is
       // replayed here with the SAME authorization. That is safe twice over: the
@@ -1427,17 +1550,22 @@ export class FacilitatorClient {
         { timeoutMs: settleTimeout, retries: this.retries, fetchImpl: stackKeyFetcher(this) },
       );
 
+      replayed = isReplayed(response);
       if (error) {
-        return {
+        const failed = withSettlementDiagnostic({
           success: false,
           error: error.error,
           ...failureFields(error),
           receipt: receiptFromErrorBody(error.body),
+          ...(replayed ? { replayed: true } : {}),
           idempotencyKey,
-        };
+        }, readSettlementErrorReason(error.body), replayed);
+        return unbound ? refuseUnboundReplay(failed) : failed;
       }
 
       const result = await response.json();
+      decoded = result;
+      if (result.success !== true) diagnostic = settlementErrorReason(result);
       // Read all three spellings. The facilitator's canonical name for this
       // field is `transaction`, and this client used to read only the two
       // camel/snake variants — so it silently returned `undefined` for the
@@ -1493,24 +1621,27 @@ export class FacilitatorClient {
         ...(result.receipt?.status === "unknown" || result.receipt?.status === "pending" ? { retryable: true, safeToReplay: false } : {}),
         // `202 settlement_in_progress` and friends: a 2xx that names its state.
         ...(!result.success && typeof result.error === 'string' && result.error ? { errorCode: result.error } : {}),
-        ...(isReplayed(response) ? { replayed: true } : {}),
+        ...(replayed ? { replayed: true } : {}),
         idempotencyKey,
       };
-      return unbound ? refuseUnboundReplay(settled) : settled;
+      const reconciled = withSettlementDiagnostic(reconcileSettleResult(settled, decoded, replayed), diagnostic, replayed);
+      return unbound ? refuseUnboundReplay(reconciled) : reconciled;
     } catch (error) {
       // Timeout or connection failure. The write may have landed -- this is the
       // same ambiguity as `forward_failed`, so it is retryable but never
       // replayed automatically. Reconcile on-chain, or by transaction hash,
       // before sending anything again -- with `idempotencyKey`, which is what
       // gets the original answer back.
-      return {
+      const reconciled = reconcileSettleResult({
         success: false,
         error: error instanceof Error ? error.message : 'Unknown error',
         retryable: true,
         safeToReplay: false,
         retryAfterSeconds: DEFAULT_RETRY_AFTER_SECONDS,
         idempotencyKey,
-      };
+      }, decoded, replayed);
+      const result = withSettlementDiagnostic(reconciled, diagnostic, replayed);
+      return unbound ? refuseUnboundReplay(result) : result;
     }
   }
 
@@ -1547,8 +1678,8 @@ export class FacilitatorClient {
       idempotencyKey: string;
     } & FacilitatorFailureFields
   > {
-    const unbound = options.idempotencyKey === undefined && !options.receiptContext;
-    const binding = { ...options, idempotencyKey: checkIdempotencyKey(options.idempotencyKey ?? createIdempotencyKey()) };
+    const binding = createFacilitatorBinding(options);
+    const unbound = FRESH_VERIFICATION_KEY in binding && !binding.receiptContext;
     const { idempotencyKey } = binding;
     // Verify first
     const verifyResult = await this.verify(paymentHeader, requirements, binding);
@@ -2288,7 +2419,9 @@ export interface PaymentConflictResponse {
 export function buildPaymentConflictResponse(
   failure: FacilitatorFailureFields & { error?: string; invalidReason?: string },
 ): PaymentConflictResponse | null {
-  if (isAuthorizationInFlight(failure)) {
+  const transactionHash = 'transactionHash' in failure ? failure.transactionHash : undefined;
+  const reconcile = requiresPaymentReconciliation(failure, transactionHash);
+  if (isAuthorizationInFlight(failure) && !reconcile) {
     const { headers, body } = buildUnavailableResponse('Payment authorization in flight', failure);
     return { status: 503, headers, body: { ...body, reason: AUTHORIZATION_IN_FLIGHT } };
   }
@@ -2526,7 +2659,7 @@ export function createPaymentMiddleware(
       }
     } catch { res.status(400).json({ error: 'receipt_context_mismatch' }); return; }
     // One key for this payment's verify, settle and their retries.
-    const binding = { idempotencyKey: createIdempotencyKey(), receiptContext };
+    const binding = createFacilitatorBinding({ receiptContext });
     const verifyResult = await client.verify(payment, requirements, binding);
     setExpressPaymentHeaders(res, verifyResult);
 
@@ -2536,6 +2669,10 @@ export function createPaymentMiddleware(
       const conflict = buildPaymentConflictResponse(verifyResult);
       if (conflict) {
         respondExpress(res, conflict);
+        return;
+      }
+      if (requiresPaymentReconciliation(verifyResult)) {
+        res.status(500).json(verificationReconciliationBody(verifyResult));
         return;
       }
       // 402 says "your payment was REJECTED, sign a new authorization". Sending
@@ -2672,16 +2809,34 @@ export interface HonoMiddlewareOptions extends PaymentMiddlewareOptions {
  * JSON, and a bare `500` is only a convention.
  */
 function settlementFailureBody(
-  failure: FacilitatorFailureFields & { error?: string },
+  failure: SettleResponse,
   fallbackReason: string,
 ): Record<string, unknown> {
+  const reconcile = requiresPaymentReconciliation(failure, failure.transactionHash);
+  const code = isPaymentReconciliationCode(failure.errorCode) ? failure.errorCode : undefined;
+  const errorCode = reconcile ? code : failure.errorCode;
   return {
     error: 'Payment settlement failed',
-    reason: failure.error || fallbackReason,
+    reason: reconcile ? code ?? 'Payment status is unconfirmed' : failure.error || fallbackReason,
     retryable: false,
-    ...(failure.errorCode !== undefined ? { errorCode: failure.errorCode } : {}),
-    ...(failure.transaction !== undefined ? { transaction: failure.transaction } : {}),
-    ...(failure.paymentId !== undefined ? { paymentId: failure.paymentId } : {}),
+    ...(typeof errorCode === 'string' ? { errorCode } : {}),
+    ...(typeof failure.transaction === 'string' ? { transaction: failure.transaction } : {}),
+    ...(typeof failure.paymentId === 'string' ? { paymentId: failure.paymentId } : {}),
+  };
+}
+
+function requiresPaymentReconciliation(failure: FacilitatorFailureFields, transactionHash?: unknown): boolean {
+  const transaction = failure.transaction ?? transactionHash;
+  return failure.retryable === false && (isPaymentReconciliationCode(failure.errorCode) ||
+    (typeof transaction === 'string' && transaction.trim() !== ''));
+}
+
+function verificationReconciliationBody(failure: VerifyResponse): Record<string, unknown> {
+  return {
+    error: 'Payment status is unconfirmed',
+    retryable: false,
+    safeToReplay: false,
+    ...(isPaymentReconciliationCode(failure.errorCode) ? { errorCode: failure.errorCode } : {}),
   };
 }
 
@@ -2833,13 +2988,16 @@ function createAcceptsPaymentGate(input: HonoMiddlewareOptions) {
       }
     } catch { return reply(400, { error: 'receipt_context_mismatch' }); }
     // One key for this payment's verify, settle and their retries.
-    const binding = { idempotencyKey: createIdempotencyKey(), receiptContext };
+    const binding = createFacilitatorBinding({ receiptContext });
     const verifyResult = await client.verify(parsed, requirement, binding);
     hooks.onResult(verifyResult);
     if (!verifyResult.isValid) {
       // See the Express branch: an admitted authorization is 409 or 503.
       const conflict = buildPaymentConflictResponse(verifyResult);
       if (conflict) return { reply: conflict };
+      if (requiresPaymentReconciliation(verifyResult)) {
+        return reply(500, verificationReconciliationBody(verifyResult));
+      }
       // See respondUnavailable: 402 here would tell the buyer to sign again for
       // an authorization the facilitator never rejected.
       if (verifyResult.retryable) {
@@ -5000,7 +5158,7 @@ export type AgentId = number | string;
 const MAINNET_IDENTITY = '0x8004A169FB4a3325136EB29fA0ceB6D2e539a432';
 const MAINNET_REPUTATION = '0x8004BAa17C55a88189AE136b182e5fdA19dE9b63';
 // Deployed after the identity/reputation pair, which is why it was missing here.
-// Verified live on all eleven EVM mainnets (Arc on 2026-09-23); SKALE Base has
+// Verified on twelve EVM mainnets (Robinhood on 2026-11-04); SKALE Base has
 // no code at this address and is the one mainnet that legitimately has no
 // validation registry.
 const MAINNET_VALIDATION = '0x8004Cc8439f36fd5F9F049D9fF86523Df6dAAB58';
@@ -5015,7 +5173,7 @@ const SOLANA_AGENT_REGISTRY = '8oo4dC4JvBLwy5tGgiH3WwK4B9PWxL9Z4XjA2jzkQMbQ';
 const SOLANA_ATOM_ENGINE = 'AToMw53aiPQ8j7iHVb4fGt6nzUNxUhcPc3tbPBZuzVVb';
 
 /**
- * ERC-8004 contract addresses per network (23 networks: 21 EVM + 2 Solana)
+ * ERC-8004 contract addresses per network (25 networks: 23 EVM + 2 Solana)
  */
 export const ERC8004_CONTRACTS: Record<string, {
   identityRegistry?: string;
@@ -5024,7 +5182,7 @@ export const ERC8004_CONTRACTS: Record<string, {
   agentRegistryProgram?: string;
   atomEngineProgram?: string;
 }> = {
-  // Mainnets (12)
+  // Mainnets (13)
   ethereum: {
     identityRegistry: MAINNET_IDENTITY,
     reputationRegistry: MAINNET_REPUTATION,
@@ -5090,13 +5248,19 @@ export const ERC8004_CONTRACTS: Record<string, {
     reputationRegistry: MAINNET_REPUTATION,
     validationRegistry: MAINNET_VALIDATION,
   },
+  // Robinhood Chain (4663), singleton registries measured on 2026-11-04.
+  robinhood: {
+    identityRegistry: MAINNET_IDENTITY,
+    reputationRegistry: MAINNET_REPUTATION,
+    validationRegistry: MAINNET_VALIDATION,
+  },
   // Deprecated alias for 'base' -- kept so existing lookups keep resolving.
   'base-mainnet': {
     identityRegistry: MAINNET_IDENTITY,
     reputationRegistry: MAINNET_REPUTATION,
     validationRegistry: MAINNET_VALIDATION,
   },
-  // Testnets (9)
+  // Testnets (10)
   'ethereum-sepolia': {
     identityRegistry: TESTNET_IDENTITY,
     reputationRegistry: TESTNET_REPUTATION,
@@ -5146,6 +5310,12 @@ export const ERC8004_CONTRACTS: Record<string, {
     reputationRegistry: TESTNET_REPUTATION,
     validationRegistry: TESTNET_VALIDATION,
   },
+  // Robinhood testnet (46630), all three registries measured on 2026-11-04.
+  'robinhood-testnet': {
+    identityRegistry: TESTNET_IDENTITY,
+    reputationRegistry: TESTNET_REPUTATION,
+    validationRegistry: TESTNET_VALIDATION,
+  },
   // Solana (2) - uses QuantuLabs 8004-solana Anchor program + ATOM Engine
   solana: {
     agentRegistryProgram: SOLANA_AGENT_REGISTRY,
@@ -5157,8 +5327,22 @@ export const ERC8004_CONTRACTS: Record<string, {
   },
 };
 
+// Derive aliases only from registered ERC-8004 networks. Payment support alone
+// does not imply an ERC-8004 deployment, and the deprecated Base spelling must
+// never replace the canonical name for eip155:8453.
+const ERC8004_NETWORK_ALIASES: Record<string, string> = {
+  'base-mainnet': 'base',
+  ...Object.fromEntries(
+    Object.keys(ERC8004_CONTRACTS)
+      .filter((network) => network !== 'base-mainnet')
+      .map((network) => [chainToCAIP2(network), network])
+      .filter(([caip2]) => caip2.startsWith('eip155:')),
+  ),
+};
+
 /**
  * Return the network name the facilitator actually accepts.
+ * Registered EVM CAIP-2 identifiers resolve to the same names as local lookups.
  *
  * `base-mainnet` reads like the canonical spelling and is not: the facilitator
  * answers `400 {"error": "Invalid network: base-mainnet"}`. Every name is passed
@@ -5166,14 +5350,17 @@ export const ERC8004_CONTRACTS: Record<string, {
  * old spelling keep working instead of being rejected at the edge.
  */
 export function wireNetwork(network: string): string {
-  return network === 'base-mainnet' ? 'base' : network;
+  return Object.hasOwn(ERC8004_NETWORK_ALIASES, network)
+    ? ERC8004_NETWORK_ALIASES[network as keyof typeof ERC8004_NETWORK_ALIASES]
+    : network;
 }
 
 /**
- * Network type for ERC-8004 operations (23 networks: 21 EVM + 2 Solana)
+ * Network type for ERC-8004 operations (25 networks: 23 EVM + 2 Solana)
  *
- * These are the names the FACILITATOR accepts, verified against
- * GET /feedback -> supportedNetworks (all 23, facilitator 2.39.0, 2026-09-23).
+ * These are the names the facilitator accepts (GET /feedback -> supportedNetworks),
+ * plus the exact CAIP-2 spellings of the 23 registered EVM networks.
+ * Use isAvailable to check an untyped network name at runtime.
  * 'base-mainnet' is kept only as a
  * deprecated alias: the facilitator rejects it outright (400 "Invalid network"),
  * so anything passed through this module is normalised to 'base' before it
@@ -5181,11 +5368,19 @@ export function wireNetwork(network: string): string {
  */
 export type Erc8004Network =
   // EVM Mainnets
-  | 'ethereum' | 'base' | 'polygon' | 'arbitrum' | 'optimism' | 'celo' | 'bsc' | 'monad' | 'avalanche' | 'scroll' | 'skale-base' | 'arc'
-  // Deprecated alias, rewritten to 'base' before it reaches the wire
+  | 'ethereum' | 'base' | 'polygon' | 'arbitrum' | 'optimism' | 'celo' | 'bsc' | 'monad' | 'avalanche' | 'scroll' | 'skale-base' | 'arc' | 'robinhood'
+  // Aliases are rewritten to canonical names for lookups and on the wire
   | 'base-mainnet'
+  // Closed literals derived from ERC8004_CONTRACTS via chainToCAIP2.
+  // erc8004-aliases.test.ts pins this union to that table; Python snapshots read it.
+  | 'eip155:1' | 'eip155:8453' | 'eip155:137' | 'eip155:42161'
+  | 'eip155:10' | 'eip155:42220' | 'eip155:56' | 'eip155:143'
+  | 'eip155:43114' | 'eip155:534352' | 'eip155:1187947933' | 'eip155:5042'
+  | 'eip155:4663' | 'eip155:11155111' | 'eip155:84532' | 'eip155:80002'
+  | 'eip155:421614' | 'eip155:11155420' | 'eip155:11142220' | 'eip155:43113'
+  | 'eip155:324705682' | 'eip155:5042002' | 'eip155:46630'
   // EVM Testnets
-  | 'ethereum-sepolia' | 'base-sepolia' | 'polygon-amoy' | 'arbitrum-sepolia' | 'optimism-sepolia' | 'celo-sepolia' | 'avalanche-fuji' | 'skale-base-sepolia' | 'arc-testnet'
+  | 'ethereum-sepolia' | 'base-sepolia' | 'polygon-amoy' | 'arbitrum-sepolia' | 'optimism-sepolia' | 'celo-sepolia' | 'avalanche-fuji' | 'skale-base-sepolia' | 'arc-testnet' | 'robinhood-testnet'
   // Solana (uses QuantuLabs 8004-solana Anchor program + ATOM Engine)
   | 'solana' | 'solana-devnet';
 
@@ -6107,6 +6302,15 @@ export interface Erc8004ClientOptions extends StackKeyOptions {
 }
 
 /**
+ * What {@link Erc8004Client.appendResponse} answers. The Python SDK's
+ * `append_response` carries the same text with its own method names: change
+ * both or neither.
+ */
+const APPEND_RESPONSE_DEPRECATED =
+  'appendResponse is deprecated and never worked: the facilitator requires a signed response. ' +
+  'Use prepareRelayedResponse and submitRelayedResponse instead.';
+
+/**
  * Client for ERC-8004 Trustless Agents API
  *
  * Provides methods for:
@@ -6790,7 +6994,8 @@ export class Erc8004Client {
    * @returns Contract addresses or undefined if not deployed
    */
   getContracts(network: Erc8004Network): typeof ERC8004_CONTRACTS[Erc8004Network] | undefined {
-    return ERC8004_CONTRACTS[network];
+    const canonical = wireNetwork(network);
+    return Object.hasOwn(ERC8004_CONTRACTS, canonical) ? ERC8004_CONTRACTS[canonical] : undefined;
   }
 
   /**
@@ -6800,7 +7005,7 @@ export class Erc8004Client {
    * @returns True if ERC-8004 contracts are deployed
    */
   isAvailable(network: string): network is Erc8004Network {
-    return network in ERC8004_CONTRACTS;
+    return Object.hasOwn(ERC8004_CONTRACTS, wireNetwork(network));
   }
 
   /**
@@ -6842,17 +7047,15 @@ export class Erc8004Client {
    * Ask what the RESPONDER must sign to author a response on-chain.
    *
    * The mirror of {@link prepareRelayedFeedback}, for the other write the
-   * registry accepts from anybody. `appendResponse` is not agent-only — the
-   * registry takes it from any address — so on the plain {@link appendResponse}
-   * route the `responder` recorded on-chain is the FACILITATOR. That does not
-   * destroy anyone's reputation the way a revoke would; it ties the
-   * facilitator's on-chain identity to a third party's content, which is its own
-   * kind of wrong.
+   * registry accepts from anybody. The registry's `appendResponse` is not
+   * agent-only — it takes a response from any address and records the sender as
+   * the `responder`. Here the sender is the responder's own account, and the
+   * facilitator only pays the gas. It replaces {@link appendResponse}, which
+   * never worked.
    *
    * **v4 delegates only.** The v3 delegate accepts exactly two selectors and
    * `appendResponse` is not one of them, so a v3 network answers 400
-   * `relay_response_needs_v4` rather than silently falling back to the route
-   * this replaces.
+   * `relay_response_needs_v4`.
    *
    * `clientAddress` and `feedbackIndex` are inside the signed struct: without
    * them one signature would answer any client's rating, or any rating at that
@@ -6908,83 +7111,47 @@ export class Erc8004Client {
   }
 
   /**
-   * Append a response to existing feedback
+   * Deprecated: sends nothing and always answers `success: false`.
    *
-   * @deprecated On this route the facilitator is the AUTHOR: the registry
-   * records `msg.sender` as the `responder`, and that is the facilitator's
-   * wallet. Where the delegate is **v4**, use {@link prepareRelayedResponse} +
-   * {@link submitRelayedResponse} instead. This route still works and is the
-   * only one available where the delegate is still v3.
+   * @deprecated Never worked. Use {@link prepareRelayedResponse} and
+   * {@link submitRelayedResponse}, where the RESPONDER signs and the
+   * facilitator pays the gas.
    *
-   * **This is NOT agent-only**, despite what this comment claimed until
-   * 2026-08-25. Verified on-chain on 2026-08-18: the registry accepts
-   * `appendResponse` from ANY address. There is no identity-owner check, here or
-   * in the contract.
+   * `POST /feedback/response` requires `clientAddress` (whose feedback is being
+   * answered) and this method has no parameter for it, so the facilitator never
+   * accepted a call.
    *
-   * @param network - Network where feedback was submitted
-   * @param agentId - Agent ID
-   * @param feedbackIndex - Index of feedback to respond to
-   * @param response - Response content
-   * @param responseUri - Optional URI to off-chain response file
-   * @returns Response result
+   * It stays so that existing code keeps importing and calling it: the arguments
+   * are the same, and it reports the failure the way it always did, as a
+   * {@link FeedbackResponse} and not an exception. `error` names the two methods
+   * above, `network` is the caller's, and there is no `status` because no
+   * request was made. Calling it again never helps (`retryable: false`).
    *
-   * @example
-   * ```ts
-   * // Agent responds to feedback
-   * const result = await erc8004.appendResponse(
-   *   'ethereum',
-   *   42,
-   *   1,
-   *   'Thank you for your feedback! We have addressed the issue.',
-   * );
-   * ```
+   * The signed pair is EVM only, on a network whose `FeedbackDelegate` is v4.
+   * Anywhere else, Solana included, call the registry's `appendResponse` from
+   * your own wallet.
+   *
+   * @param network - Copied to the answer
+   * @param _agentId - Ignored
+   * @param _feedbackIndex - Ignored
+   * @param _response - Ignored
+   * @param _options - Ignored
+   * @returns `success: false` with the reason in `error`
    */
   async appendResponse(
     network: Erc8004Network,
-    agentId: AgentId,
-    feedbackIndex: number,
-    response: string,
-    options?: { responseUri?: string; sealHash?: string }
+    _agentId: AgentId,
+    _feedbackIndex: number,
+    _response: string,
+    _options?: { responseUri?: string; sealHash?: string }
   ): Promise<FeedbackResponse> {
-    const url = `${this.baseUrl}/feedback/response`;
-
-    const payload: Record<string, unknown> = {
-      x402Version: 1,
-      network: wireNetwork(network),
-      agentId,
-      feedbackIndex,
-      response,
+    return {
+      success: false,
+      error: APPEND_RESPONSE_DEPRECATED,
+      network,
+      retryable: false,
+      safeToReplay: false,
     };
-    if (options?.responseUri) {
-      payload.responseUri = options.responseUri;
-    }
-    if (options?.sealHash) {
-      payload.sealHash = options.sealHash;
-    }
-
-    try {
-      const { response: fetchResponse, error } = await this.writeJson(url, payload);
-
-      if (error) {
-        return {
-          success: false,
-          error: error.error,
-          network,
-          ...failureFields(error),
-        };
-      }
-
-      return await fetchResponse.json();
-    } catch (error) {
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : 'Unknown error',
-        network,
-        retryable: true,
-        safeToReplay: false,
-        retryAfterSeconds: DEFAULT_RETRY_AFTER_SECONDS,
-      };
-    }
   }
 
   /**
@@ -7349,7 +7516,7 @@ export function buildErc8004PaymentRequirements(
 //   operator.charge()           -> escrow.charge()       (direct payment)
 //   operator.refundPostEscrow() -> escrow.refund()       (dispute refund)
 //
-// On a 'v3' operator (Arc, Arc Testnet) the client maps RELEASE to
+// On a 'v3' operator (Arc, Arc Testnet, Robinhood Chain) the client maps RELEASE to
 // operator.capture() and REFUND IN ESCROW to operator.void(), which returns
 // the WHOLE capturable amount. See OPERATOR_ABI_V3.
 // ============================================================================
@@ -7416,7 +7583,18 @@ export const USDC_DOMAIN_NAME: Record<number, string> = {
   143: 'USDC',            // Monad
   5042: arcUsdc('arc').name,             // Arc ('USDC', from src/chains)
   5042002: arcUsdc('arc-testnet').name,  // Arc Testnet ('USDC', from src/chains)
+  4663: robinhoodUsdg().name,            // Robinhood Chain (USDG 'Global Dollar', from src/chains)
 };
+
+/**
+ * USDC EIP-712 domain version per chain, where it is not `'2'`: the version
+ * `AdvancedEscrowClient` signs `ReceiveWithAuthorization` under. Every other
+ * chain signs `'2'`, as it always has. Robinhood Chain's token is USDG, whose
+ * domain version is `'1'` (from src/chains; its `version()` reverts on-chain).
+ */
+export const USDC_DOMAIN_VERSION: Readonly<Record<number, string>> = Object.freeze({
+  4663: robinhoodUsdg().version,         // Robinhood Chain (USDG '1', from src/chains)
+});
 
 /**
  * Per-chain escrow contract addresses: {@link ESCROW_CONTRACTS} lives in
@@ -7489,6 +7667,12 @@ export interface AdvancedPaymentInfo {
   minFeeBps: number;
   maxFeeBps: number;
   feeReceiver: string;
+  /**
+   * bytes32 on the wire, uint256 in the struct. Every method of
+   * {@link AdvancedEscrowClient} reads it through `canonicalEscrowSalt` and
+   * sends it as `0x` + 64 lowercase hex digits, whatever form it was given in;
+   * a string with no 0x is refused, not guessed.
+   */
   salt: string;
 }
 
@@ -7666,7 +7850,8 @@ export interface AdvancedEscrowClientOptions extends StackKeyOptions {
    * Supported chains: 8453 (Base), 84532 (Base Sepolia), 1 (Ethereum),
    * 11155111 (Ethereum Sepolia), 137 (Polygon), 42161 (Arbitrum),
    * 10 (Optimism), 42220 (Celo), 143 (Monad), 43114 (Avalanche),
-   * 1187947933 (SKALE Base), 5042 (Arc), 5042002 (Arc Testnet).
+   * 1187947933 (SKALE Base), 5042 (Arc), 5042002 (Arc Testnet),
+   * 4663 (Robinhood Chain, USDG).
    */
   chainId?: number;
   /** Contract addresses (auto-resolved from chainId if not provided) */
@@ -7826,6 +8011,7 @@ export const ESCROW_OPERATOR_GENERATION: Record<number, EscrowOperatorGeneration
   1187947933: 'v2',  // SKALE Base
   5042: 'v3',        // Arc
   5042002: 'v3',     // Arc Testnet
+  4663: 'v3',        // Robinhood Chain
 };
 
 /** Operator generation of a chain; `'v1'` when the chain is not listed. */
@@ -7840,10 +8026,12 @@ export function getEscrowOperatorGeneration(chainId: number): EscrowOperatorGene
  * Supported chains: Base (8453), Base Sepolia (84532), Ethereum (1),
  * Ethereum Sepolia (11155111), Polygon (137), Arbitrum (42161),
  * Optimism (10), Celo (42220), Monad (143), Avalanche (43114),
- * SKALE Base (1187947933), Arc (5042), Arc Testnet (5042002).
+ * SKALE Base (1187947933), Arc (5042), Arc Testnet (5042002),
+ * Robinhood Chain (4663, USDG: domain {@link USDC_DOMAIN_NAME} /
+ * {@link USDC_DOMAIN_VERSION}).
  *
  * The operator ABI follows the chain's {@link ESCROW_OPERATOR_GENERATION}.
- * On Arc and Arc Testnet (`'v3'`) `release` sends `capture`, `refundInEscrow`
+ * On Arc, Arc Testnet and Robinhood Chain (`'v3'`) `release` sends `capture`, `refundInEscrow`
  * sends `void` (whole capturable amount only), `refundPostEscrow` sends
  * `refund`, and `charge` refuses without signing or sending.
  *
@@ -7970,7 +8158,10 @@ export class AdvancedEscrowClient {
    * @param receiver - Worker's wallet address
    * @param amount - Amount in token atomic units (e.g., '5000000' for $5 USDC)
    * @param tier - Task tier determines timing parameters
-   * @param salt - Random salt (auto-generated if not provided)
+   * @param salt - Random salt (auto-generated if not provided). Returned in
+   *   its canonical form, `0x` + 64 lowercase hex digits: `0x5eedc0de` comes
+   *   back left-padded, and a string with no 0x throws
+   *   (`canonicalEscrowSalt`).
    */
   buildPaymentInfo(
     receiver: string,
@@ -8014,9 +8205,12 @@ export class AdvancedEscrowClient {
     const reviewBase = Math.max(now, opts?.deadline ?? now);
     const authorizationExpiry = Math.max(now + t.auth, reviewBase + reviewWindow);
     const refundExpiry = Math.max(now + t.refund, authorizationExpiry + REFUND_WINDOW_SEC);
-    // Use crypto-safe randomness (Node.js crypto or Web Crypto API)
-    let generatedSalt = salt;
-    if (!generatedSalt) {
+    // Use crypto-safe randomness (Node.js crypto or Web Crypto API). A given
+    // salt and a generated one leave in the same canonical form.
+    let generatedSalt: string;
+    if (salt) {
+      generatedSalt = canonicalEscrowSalt(salt);
+    } else {
       const bytes = new Uint8Array(32);
       if (typeof globalThis.crypto !== 'undefined' && globalThis.crypto.getRandomValues) {
         globalThis.crypto.getRandomValues(bytes);
@@ -8026,7 +8220,7 @@ export class AdvancedEscrowClient {
         const buf = nodeCrypto.randomBytes(32);
         bytes.set(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
       }
-      generatedSalt = '0x' + Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('');
+      generatedSalt = canonicalEscrowSalt(bytes);
     }
 
     // Fee bounds come from ONE place — the same constants `buildEscrowPreAuth`
@@ -8090,7 +8284,10 @@ export class AdvancedEscrowClient {
           paymentInfo.minFeeBps,
           paymentInfo.maxFeeBps,
           paymentInfo.feeReceiver,
-          paymentInfo.salt,
+          // Not the raw value: ethers reads "12345" as DECIMAL, while
+          // computeEscrowNonce and the lifecycle order read the salt through
+          // canonicalEscrowSalt. One escrow, one nonce.
+          canonicalEscrowSalt(paymentInfo.salt),
         ],
       ],
     );
@@ -8112,7 +8309,7 @@ export class AdvancedEscrowClient {
   private async signErc3009(auth: Record<string, string>): Promise<string> {
     const domain = {
       name: USDC_DOMAIN_NAME[this.chainId] || 'USD Coin',
-      version: '2',
+      version: Object.hasOwn(USDC_DOMAIN_VERSION, this.chainId) ? USDC_DOMAIN_VERSION[this.chainId] : '2',
       chainId: this.chainId,
       verifyingContract: this.contracts.usdc,
     };
@@ -8169,7 +8366,7 @@ export class AdvancedEscrowClient {
       pi.minFeeBps,
       pi.maxFeeBps,
       pi.feeReceiver,
-      pi.salt,
+      canonicalEscrowSalt(pi.salt),
     ];
   }
 
@@ -8183,6 +8380,10 @@ export class AdvancedEscrowClient {
     if (!this.payerAddress) await this.init();
 
     try {
+      // What goes out, and what the caller gets back to release or refund
+      // with: the same paymentInfo, its salt in the canonical form x402-rs
+      // reads (FixedBytes<32>). A number or a short hex used to leave as given.
+      const wirePaymentInfo = { ...paymentInfo, salt: canonicalEscrowSalt(paymentInfo.salt) };
       const nonce = await this.computeNonce(paymentInfo);
 
       const auth = {
@@ -8201,7 +8402,7 @@ export class AdvancedEscrowClient {
         payload: {
           authorization: auth,
           signature,
-          paymentInfo: paymentInfo,
+          paymentInfo: wirePaymentInfo,
         },
         paymentRequirements: {
           scheme: 'escrow',
@@ -8234,23 +8435,28 @@ export class AdvancedEscrowClient {
           return {
             success: true,
             transactionHash: result.transaction,
-            paymentInfo,
-            salt: paymentInfo.salt,
+            paymentInfo: wirePaymentInfo,
+            salt: wirePaymentInfo.salt,
           };
         }
-        return { success: false, error: result.errorReason };
+        const evidence = paymentReconciliationFields(result, 'settle');
+        return {
+          success: false,
+          error: evidence?.errorCode ?? settlementErrorReason(result) ?? result.errorReason,
+          ...(evidence?.transaction !== undefined ? { transactionHash: evidence.transaction } : {}),
+        };
       } catch (fetchErr: any) {
         clearTimeout(timeoutId);
 
         // On timeout, check on-chain state as fallback
         if (fetchErr.name === 'AbortError') {
           try {
-            const state = await this.queryEscrowState(paymentInfo);
+            const state = await this.queryEscrowState(wirePaymentInfo);
             if (state.capturableAmount && BigInt(state.capturableAmount) > 0n) {
               return {
                 success: true,
-                paymentInfo,
-                salt: paymentInfo.salt,
+                paymentInfo: wirePaymentInfo,
+                salt: wirePaymentInfo.salt,
               };
             }
           } catch { /* fallback query failed, report original timeout */ }
@@ -8268,7 +8474,7 @@ export class AdvancedEscrowClient {
    *
    * Calls PaymentOperator.release() -> escrow.capture()
    *
-   * On a `'v3'` operator (Arc, Arc Testnet) it calls
+   * On a `'v3'` operator (Arc, Arc Testnet, Robinhood Chain) it calls
    * `PaymentOperator.capture(paymentInfo, amount, 0x)` instead, after checking
    * that the operator has code ({@link ESCROW_OPERATOR_NOT_DEPLOYED}).
    *
@@ -8322,7 +8528,7 @@ export class AdvancedEscrowClient {
    *
    * Calls PaymentOperator.refundInEscrow() -> escrow.partialVoid()
    *
-   * On a `'v3'` operator (Arc, Arc Testnet) it calls
+   * On a `'v3'` operator (Arc, Arc Testnet, Robinhood Chain) it calls
    * `PaymentOperator.void(paymentInfo, 0x)`, which takes no amount and returns
    * the WHOLE `capturableAmount`. So it first reads that amount on-chain
    * (`AuthCaptureEscrow.getHash` + `paymentState`) and sends only when
@@ -8434,7 +8640,9 @@ export class AdvancedEscrowClient {
         minFeeBps: paymentInfo.minFeeBps,
         maxFeeBps: paymentInfo.maxFeeBps,
         feeReceiver: paymentInfo.feeReceiver,
-        salt: paymentInfo.salt,
+        // x402-rs reads FixedBytes<32>: a number or a short hex is rejected
+        // there, and this release would never go out.
+        salt: canonicalEscrowSalt(paymentInfo.salt),
       };
       const releaseAmount = amount || paymentInfo.maxAmount;
 
@@ -8485,7 +8693,9 @@ export class AdvancedEscrowClient {
           { timeoutMs: this.timeout, retries: this.retries, fetchImpl: stackKeyFetcher(this) },
         );
         if (error) {
-          return { success: false, error: error.error, ...failureFields(error) };
+          return {
+            success: false, error: readSettlementErrorReason(error.body) ?? error.error, ...failureFields(error),
+          };
         }
         const result = await response.json();
 
@@ -8500,11 +8710,15 @@ export class AdvancedEscrowClient {
         // name the status and what the body DID carry so the caller has a
         // thread to pull. Divergence between the two SDKs is exactly what let
         // the escrow-window bug live in one of them for weeks.
+        const evidence = paymentReconciliationFields(result, 'settle');
         return {
+          ...evidence,
           success: false,
           error:
+            settlementErrorReason(result) ||
             result.errorReason ||
             result.error ||
+            evidence?.errorCode ||
             `Release refused with no reason (HTTP ${response.status}, body keys: ${Object.keys(result ?? {}).sort().join(', ') || 'none'})`,
         };
       } catch (fetchErr: any) {
@@ -8594,7 +8808,7 @@ export class AdvancedEscrowClient {
         minFeeBps: paymentInfo.minFeeBps,
         maxFeeBps: paymentInfo.maxFeeBps,
         feeReceiver: paymentInfo.feeReceiver,
-        salt: paymentInfo.salt,
+        salt: canonicalEscrowSalt(paymentInfo.salt),
       };
       const refundAmount = amount || paymentInfo.maxAmount;
 
@@ -8644,7 +8858,9 @@ export class AdvancedEscrowClient {
           { timeoutMs: this.timeout, retries: this.retries, fetchImpl: stackKeyFetcher(this) },
         );
         if (error) {
-          return { success: false, error: error.error, ...failureFields(error) };
+          return {
+            success: false, error: readSettlementErrorReason(error.body) ?? error.error, ...failureFields(error),
+          };
         }
         const result = await response.json();
 
@@ -8654,11 +8870,15 @@ export class AdvancedEscrowClient {
             transactionHash: result.transaction || result.transactionHash || result.transaction_hash,
           };
         }
+        const evidence = paymentReconciliationFields(result, 'settle');
         return {
+          ...evidence,
           success: false,
           error:
+            settlementErrorReason(result) ||
             result.errorReason ||
             result.error ||
+            evidence?.errorCode ||
             `Refund refused with no reason (HTTP ${response.status}, body keys: ${Object.keys(result ?? {}).sort().join(', ') || 'none'})`,
         };
       } catch (fetchErr: any) {
@@ -8714,7 +8934,7 @@ export class AdvancedEscrowClient {
         minFeeBps: paymentInfo.minFeeBps,
         maxFeeBps: paymentInfo.maxFeeBps,
         feeReceiver: paymentInfo.feeReceiver,
-        salt: paymentInfo.salt,
+        salt: canonicalEscrowSalt(paymentInfo.salt),
       },
       payer: this.payerAddress,
       network: `eip155:${this.chainId}`,
@@ -8745,7 +8965,7 @@ export class AdvancedEscrowClient {
    * Calls PaymentOperator.charge() -> escrow.charge()
    * Funds go directly from payer to receiver.
    *
-   * Not available on a `'v3'` operator (Arc, Arc Testnet): it returns
+   * Not available on a `'v3'` operator (Arc, Arc Testnet, Robinhood Chain): it returns
    * {@link ESCROW_UNSUPPORTED_ON_GENERATION} without signing or sending.
    *
    * @param paymentInfo - PaymentInfo with receiver and amount
@@ -8821,7 +9041,7 @@ export class AdvancedEscrowClient {
    *
    * Kept for future use when tokenCollector is implemented.
    *
-   * On a `'v3'` operator (Arc, Arc Testnet) it calls
+   * On a `'v3'` operator (Arc, Arc Testnet, Robinhood Chain) it calls
    * `PaymentOperator.refund(paymentInfo, amount, tokenCollector, collectorData)`
    * -> escrow.refund(), the same arguments, after checking that the operator
    * has code ({@link ESCROW_OPERATOR_NOT_DEPLOYED}).
@@ -8882,7 +9102,7 @@ export class AdvancedEscrowClient {
   }
 
   // ==========================================================================
-  // INTERNAL: 'v3' operator (Arc, Arc Testnet)
+  // INTERNAL: 'v3' operator (Arc, Arc Testnet, Robinhood Chain)
   // ==========================================================================
 
   /** The refusal of a call a 'v3' operator does not have, or null elsewhere. */

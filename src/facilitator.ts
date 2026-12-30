@@ -158,8 +158,11 @@ export function getFacilitatorAddress(
   chainName: string,
   networkType?: string
 ): string | undefined {
-  // Check for exact chain match first
-  const exactMatch = FACILITATOR_ADDRESSES[chainName as keyof typeof FACILITATOR_ADDRESSES];
+  // Check for exact chain match first: the table's own entries only, so a
+  // name such as `constructor` is no chain and finds no address.
+  const exactMatch = Object.hasOwn(FACILITATOR_ADDRESSES, chainName)
+    ? FACILITATOR_ADDRESSES[chainName as keyof typeof FACILITATOR_ADDRESSES]
+    : undefined;
   if (exactMatch) {
     return exactMatch;
   }

@@ -1241,11 +1241,25 @@ export function getChainById(chainId: number): ChainConfig | undefined {
 }
 
 /**
- * Get chain config by name (case-insensitive)
+ * `table`'s own entry for `key`, never a member every object inherits.
+ *
+ * The registry and its aliases are plain objects, so indexing them with a name
+ * such as `'constructor'` or `'__proto__'` answers with a member of
+ * `Object.prototype` instead of nothing. Same rule as `ownToken` below.
+ */
+function ownEntry<T>(table: Readonly<Record<string, T>>, key: string): T | undefined {
+  return Object.hasOwn(table, key) ? table[key] : undefined;
+}
+
+/**
+ * Get chain config by name (case-insensitive), or one of its `CHAIN_ALIASES`.
+ *
+ * Only the registry's own entries count: a name that is not a network of this
+ * SDK finds `undefined`, whatever members a plain object inherits.
  */
 export function getChainByName(name: string): ChainConfig | undefined {
   const key = name.toLowerCase();
-  return SUPPORTED_CHAINS[key] ?? SUPPORTED_CHAINS[CHAIN_ALIASES[key] ?? ''];
+  return ownEntry(SUPPORTED_CHAINS, key) ?? ownEntry(SUPPORTED_CHAINS, ownEntry(CHAIN_ALIASES, key) ?? '');
 }
 
 /**
@@ -1426,6 +1440,18 @@ export function isXRPLChain(chainName: string): boolean {
 // ============================================================================
 
 /**
+ * The chain's own `tokens` entry for `tokenType`, never one it inherits.
+ *
+ * `tokens` is a plain object, so indexing it with a key that arrives from
+ * untyped JavaScript or JSON (`'constructor'`, `'toString'`, `'__proto__'`)
+ * returns a member of `Object.prototype` as if it were a token: no address
+ * and no decimals, and ethers' `parseUnits` reads missing decimals as 18.
+ */
+function ownToken(chain: ChainConfig, tokenType: TokenType): TokenConfig | undefined {
+  return chain.tokens && Object.hasOwn(chain.tokens, tokenType) ? chain.tokens[tokenType] : undefined;
+}
+
+/**
  * Get token configuration for a specific chain and token type
  * Falls back to USDC config if token not found (for backward compatibility)
  *
@@ -1441,8 +1467,9 @@ export function getTokenConfig(
   if (!chain) return undefined;
 
   // Try to get from tokens map first (new multi-token support)
-  if (chain.tokens && chain.tokens[tokenType]) {
-    return chain.tokens[tokenType];
+  const own = ownToken(chain, tokenType);
+  if (own) {
+    return own;
   }
 
   // Fall back to usdc config for backward compatibility
@@ -1558,7 +1585,7 @@ export function isTokenSupported(chainName: string, tokenType: TokenType): boole
   if (!chain) return false;
 
   // Check tokens map
-  if (chain.tokens && chain.tokens[tokenType]) {
+  if (ownToken(chain, tokenType)) {
     return true;
   }
 
@@ -1579,7 +1606,7 @@ export function isTokenSupported(chainName: string, tokenType: TokenType): boole
 export function getChainsByToken(tokenType: TokenType): ChainConfig[] {
   return Object.values(SUPPORTED_CHAINS).filter(chain => {
     if (!chain.x402.enabled) return false;
-    if (chain.tokens && chain.tokens[tokenType]) return true;
+    if (ownToken(chain, tokenType)) return true;
     if (tokenType === 'usdc') return true; // USDC is universal
     return false;
   });

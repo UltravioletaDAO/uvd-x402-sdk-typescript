@@ -30,6 +30,7 @@
  *           {"op":"usdc_domains"}
  *           {"op":"escrow_pre_auth","cases":[{id,network,networkConfig,receiver,
  *                                             amountAtomic,privateKey}]}
+ *           {"op":"canonical_salt","cases":[{id,input:{type,value?,hex?}}]}
  *   stdout  {"runtime":"typescript", ...}   exit 0
  *           {"error":"…"}                   exit 1
  */
@@ -436,6 +437,53 @@ async function escrowPreAuth(cases) {
   return { runtime: 'typescript', results };
 }
 
+/**
+ * The JavaScript value a salt case describes. JSON alone cannot carry a
+ * bigint, bytes or a number past 2**53 - 1, so the driver describes each input
+ * and each agent builds it. An input this agent cannot build is a driver bug,
+ * not a refusal: it ends the run.
+ */
+function saltInput(spec) {
+  switch (spec?.type) {
+    case 'str':
+      return spec.value;
+    case 'int':
+      return BigInt(spec.value);
+    case 'number':
+      return Number(spec.value);
+    case 'bytes':
+      return Uint8Array.from(Buffer.from(spec.hex, 'hex'));
+    case 'bool':
+      return spec.value;
+    case 'null':
+      return null;
+    default:
+      return die(`unknown salt input type ${JSON.stringify(spec?.type)}`);
+  }
+}
+
+/**
+ * Read each salt through the SDK's `canonicalEscrowSalt`: the canonical hex, or
+ * the refusal with its code, so the driver can tell the SDK's own refusal
+ * (`INVALID_CONFIG`) from a crash.
+ */
+async function readSalts(cases) {
+  const results = [];
+  for (const c of cases) {
+    const value = saltInput(c.input);
+    try {
+      results.push({ id: c.id, salt: root.canonicalEscrowSalt(value) });
+    } catch (error) {
+      results.push({
+        id: c.id,
+        error: String(error?.message ?? error),
+        errorType: error?.code ?? error?.name ?? typeof error,
+      });
+    }
+  }
+  return { runtime: 'typescript', results };
+}
+
 try {
   const request = JSON.parse(await readStdin());
   let response;
@@ -448,6 +496,7 @@ try {
   else if (request.op === 'sign_typed_data_text') response = await signTypedDataText(request.cases);
   else if (request.op === 'usdc_domains') response = await usdcDomains();
   else if (request.op === 'escrow_pre_auth') response = await escrowPreAuth(request.cases);
+  else if (request.op === 'canonical_salt') response = await readSalts(request.cases);
   else die(`unknown op: ${JSON.stringify(request.op)}`);
   process.stdout.write(JSON.stringify(response));
 } catch (error) {

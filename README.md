@@ -1,16 +1,22 @@
 # uvd-x402-sdk
 
-Gasless crypto payments across 29 blockchain networks using the x402 protocol.
+Gasless crypto payments across 31 enabled blockchain networks using the x402 protocol.
 
 Users sign a message or transaction, and the Ultravioleta facilitator handles on-chain settlement. No gas fees for users.
 
-**New in v2.94.0**: EURC on Arc mainnet and testnet, six-decimal euro amounts and token-specific signatures. Gas remains USDC. Funded EURC payments confirmed on Arc mainnet (x402 v1 and v2, 2026-09-22); Arc testnet funded acceptance pending. [Arc EURC guide](docs/networks/arc.md#eurc-prices-in-euros).
+**Arc EURC**: EURC on Arc mainnet and testnet, six-decimal euro amounts and token-specific signatures. Gas remains USDC. Funded EURC payments confirmed on Arc mainnet (x402 v1 and v2, 2026-09-22); Arc testnet funded acceptance pending. [Arc EURC guide](docs/networks/arc.md#eurc-prices-in-euros).
 
-**New in v2.95.0**: Hedera mainnet and testnet accept native USDC payments only, with offline signing and buyer/merchant helpers. HBAR funds sponsor network fees and is rejected as payment. [Hedera guide](docs/networks/hedera.md). Arc USDC/EURC remains supported on mainnet and testnet.
+**Native Hedera**: Hedera mainnet and testnet accept native USDC payments only, with offline signing and buyer/merchant helpers. HBAR funds sponsor network fees and is rejected as payment. [Hedera guide](docs/networks/hedera.md).
+
+See the [CHANGELOG](CHANGELOG.md) for release history.
 
 ## Features
 
-- **31 Networks**: EVM (19 including HashKey Chain, Arc, Scroll, SKALE Base, Robinhood Chain), Solana, Fogo, Stellar, NEAR, Algorand, Sui, XRP Ledger, Hedera (mainnet + testnet)
+**NEAR ERC-8004:** separate identity NFTs and reputation registries, payment-backed Arras feedback, config-bound wallet transactions and strict offline outcome parsing on mainnet and testnet. [Execution Market integration guide](docs/near-erc8004.md).
+
+**Arras NEAR escrow:** offline local-key NEP-366 authorization, canonical Rust payment IDs and pull lifecycle helpers through `uvd-x402-sdk/near`. [Guide and agent example](docs/near-escrow.md). As of 2026-11-08, the production facilitator advertises escrow on mainnet (`near` / `near:mainnet`) for `v1.arras-escrow.near` and on testnet for `arras-v1b-1101.testnet`, with operator `em` on both. These are also the SDK's registered escrow contracts; check [`/supported`](https://facilitator.ultravioletadao.xyz/supported) before use. Since 2.115.0 the SDK also signs for Arras v2 on mainnet (`v2.arras-escrow.near`): `signOperatorTicket` / `verifyOperatorTicket` and the optional `dispute_deadline` and `operator_ticket` of the v2 msg. The facilitator does not relay v2 yet.
+
+- **31 Enabled Payment Networks**: EVM (19), SVM (2: Solana and Fogo), Stellar (1), NEAR (1), Algorand (2), Sui (2), XRP Ledger (2), native Hedera (2). Mainnets and registered testnets are counted separately; aliases and disabled entries are excluded.
 - **Multi-Stablecoin**: USDC, EURC, AUSD, PYUSD, USDT, USDG (Robinhood Chain)
 - **x402 v1 & v2**: Protocol auto-detection; native Hedera supports v2/exact only
 - **Gasless**: Facilitator pays all network fees
@@ -19,7 +25,7 @@ Users sign a message or transaction, and the Ultravioleta facilitator handles on
 - **React & Wagmi**: First-class integrations
 - **Signing Wallet Adapters**: EnvKeyAdapter (server/CLI), OWSWalletAdapter (Open Wallet Standard vault, Node), or bring your own
 - **ERC-8128 Signed Requests**: Authenticate HTTP requests with a wallet (RFC 9421 + EIP-191) — no API keys
-- **ERC-8004 Trustless Agents**: On-chain reputation and identity across 23 networks (21 EVM + 2 Solana)
+- **ERC-8004 Trustless Agents**: On-chain reputation and identity across 25 networks (23 EVM + 2 Solana)
 - **Escrow & Refunds**: Hold payments with dispute resolution
 - **Advanced Escrow**: Full escrow lifecycle (authorize, release, refund, charge) with SigningWalletAdapter support
 - **Escrow Pre-Auth**: Sign-on-assignment `X-Payment-Auth` builder (`buildEscrowPreAuth`) — vector-pinned parity with the Python SDK and Execution Market
@@ -686,7 +692,9 @@ const paymentAuth = await buildEscrowPreAuth(new EnvKeyAdapter(), {
 // Send as the X-Payment-Auth header (raw JSON, NOT base64).
 ```
 
-Any `SigningWalletAdapter` works as the signer (only `signTypedData` is used); browser wallets can pass a minimal `{ signTypedData }` wrapper. Validation fails loud instead of falling back: incomplete network config, unknown tier, bounty outside the on-chain deposit limit ($100), or a `maxFeeBps` below the operator's 1300 bps all throw before anything is signed. What the config asserts is also checked against the SDK's own tables before signing, as in the Python SDK: the `chain_id` against the `network` you name (a registry name or `eip155:<id>`), the escrow, token collector and USDC against `ESCROW_CONTRACTS`, the operator against `ESCROW_OPERATORS`, `maxFeeBps` against the chain's ceiling in `ESCROW_MAX_FEE_BPS`, and the USDC EIP-712 domain (`usdc_domain_name` / `usdc_domain_version`) against the token's on-chain domain in `VERIFIED_USDC_DOMAINS`. A contradiction throws `INVALID_CONFIG`, and so do a `network` the SDK does not register and a chain without a row in each of the four tables, with or without `network`; name the network you expect to pay on, from your own code, never one read from the config. A server-published tier window must be an integer from 0 to its `ESCROW_TIER_WINDOW_MAX`, and `authorizationExpiry` at most `ESCROW_MAX_AUTHORIZATION_SEC` after now: past either, the SDK refuses, it never clamps. `computeEscrowNonce` is exported to reproduce `AuthCaptureEscrow.getHash` externally.
+Any `SigningWalletAdapter` works as the signer (only `signTypedData` is used); browser wallets can pass a minimal `{ signTypedData }` wrapper. Validation fails loud instead of falling back: incomplete network config, unknown tier, bounty outside the on-chain deposit limit ($100), or a `maxFeeBps` below the operator's 1300 bps all throw before anything is signed. What the config asserts is also checked against the SDK's own tables before signing, as in the Python SDK: the `chain_id` against the `network` you name (a registry name or `eip155:<id>`), the escrow, token collector and USDC against `ESCROW_CONTRACTS`, the operator against `ESCROW_OPERATORS`, `maxFeeBps` against the chain's ceiling in `ESCROW_MAX_FEE_BPS`, and the USDC EIP-712 domain (`usdc_domain_name` / `usdc_domain_version`) against the token's on-chain domain in `VERIFIED_USDC_DOMAINS`. A contradiction throws `INVALID_CONFIG`, and so do a `network` the SDK does not register and a chain without a row in each of the four tables, with or without `network`; name the network you expect to pay on, from your own code, never one read from the config. A server-published tier window must be an integer from 0 to its `ESCROW_TIER_WINDOW_MAX`, and `authorizationExpiry` at most `ESCROW_MAX_AUTHORIZATION_SEC` after now: past either, the SDK refuses, it never clamps. `computeEscrowNonce` is exported to reproduce `AuthCaptureEscrow.getHash` externally. It, the lifecycle order and `AdvancedEscrowClient` read `paymentInfo.salt` through `canonicalEscrowSalt` (also exported), so one escrow has one nonce and the wire always carries the salt as `0x` + 64 lowercase hex: a bigint, a safe integer, up to 32 bytes or a `0x`-hex string (a short or odd one is left-padded) are accepted, and a string with no `0x` (hex letters or not) or with whitespace around it is refused rather than guessed or trimmed.
+
+On Robinhood Chain (`network: 'robinhood'` or `'eip155:4663'`) the escrow moves Paxos USDG, not USDC: the config's `usdc` is USDG (`0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168`, 6 decimals) and its domain is `Global Dollar` / `1`, the row `VERIFIED_USDC_DOMAINS[4663]` holds. The escrow, token collector and operator are Arc's (x402r canonical escrow). Robinhood testnet (`46630`) has no escrow and is refused like any chain without rows.
 
 ## Batch Settlement (buyer)
 
@@ -796,12 +804,19 @@ const header = svm.encodePaymentHeader(payload, chainConfig);
 
 ## Supported Networks
 
-### EVM (16)
+The tables list the 31 enabled entries returned by `getEnabledChains()` from
+[`src/chains/index.ts`](src/chains/index.ts). BSC is registered but disabled and
+is excluded; aliases do not add networks. This payment-network count is separate
+from the ERC-8004 registry count. The NEAR escrow helpers additionally support
+`near:testnet`, which is not a separate entry in this chain registry. Facilitator
+availability is deployment-specific: check [`/supported`](https://facilitator.ultravioletadao.xyz/supported).
+
+### EVM (19)
 
 | Network | Chain ID | Tokens |
 |---------|----------|--------|
 | Base | 8453 | USDC, EURC |
-| Ethereum | 1 | USDC, EURC, AUSD, PYUSD, USDT |
+| Ethereum | 1 | USDC, EURC, AUSD, PYUSD |
 | Polygon | 137 | USDC, AUSD |
 | Arbitrum | 42161 | USDC, AUSD, USDT |
 | Optimism | 10 | USDC, USDT |
@@ -809,7 +824,7 @@ const header = svm.encodePaymentHeader(payload, chainConfig);
 | Celo | 42220 | USDC, USDT |
 | HyperEVM | 999 | USDC |
 | Unichain | 130 | USDC |
-| Monad | 143 | USDC, AUSD |
+| Monad | 143 | USDC, AUSD, USDT |
 | Scroll | 534352 | USDC |
 | SKALE Base | 1187947933 | USDC.e |
 | SKALE Base Sepolia | 324705682 | USDC.e |
@@ -838,21 +853,34 @@ const header = svm.encodePaymentHeader(payload, chainConfig);
 | Network | USDC ASA | Wallet |
 |---------|----------|--------|
 | Algorand | 31566704 | Lute, Pera |
+| Algorand Testnet | 10458941 | Lute, Pera |
 
 ### Sui
 
 | Network | Tokens | Wallet |
 |---------|--------|--------|
 | Sui | USDC, AUSD | Sui Wallet |
+| Sui Testnet | USDC | Sui Wallet |
 
 ### XRPL
 
-XRP Ledger settles in **native XRP** (6 decimals / drops) using the **t54 pre-signed Payment blob** scheme. The client builds and fully signs the Payment off-chain and sends `{ signedTxBlob }` to the facilitator. There is no stablecoin/token contract on XRPL. Use network ids `xrpl-mainnet` and `xrpl-testnet`. See [XRPL (XRP Ledger)](#xrpl-xrp-ledger) above for the `uvd-x402-sdk/xrpl` provider usage.
+XRP Ledger settles in **native XRP** (6 decimals / drops) using the **t54 pre-signed Payment blob** scheme. The client builds and fully signs the Payment off-chain and sends `{ signedTxBlob }` to the facilitator. There is no stablecoin/token contract on XRPL. Use network ids `xrpl` (alias `xrpl-mainnet`) and `xrpl-testnet`. See [XRPL (XRP Ledger)](#xrpl-xrp-ledger) above for the `uvd-x402-sdk/xrpl` provider usage.
 
 | Network | Asset | Network ID | Provider |
 |---------|-------|------------|----------|
-| XRP Ledger | XRP (native) | xrpl-mainnet | `uvd-x402-sdk/xrpl` |
+| XRP Ledger | XRP (native) | xrpl | `uvd-x402-sdk/xrpl` |
 | XRP Ledger Testnet | XRP (native) | xrpl-testnet | `uvd-x402-sdk/xrpl` |
+
+### Native Hedera (2)
+
+| Network | Network ID | USDC token | Provider |
+|---------|------------|------------|----------|
+| Hedera | `hedera:mainnet` | `0.0.456858` | `uvd-x402-sdk/hedera` |
+| Hedera Testnet | `hedera:testnet` | `0.0.429274` | `uvd-x402-sdk/hedera` |
+
+Native Hedera supports x402 v2/exact with six-decimal USDC payments. HBAR pays
+sponsor network fees only; these are native ledgers, not EVM chains 295/296.
+See the [Hedera guide](docs/networks/hedera.md).
 
 ### Other
 
@@ -1379,19 +1407,37 @@ response.
 
 ## ERC-8004 Trustless Agents
 
-Build verifiable on-chain reputation for AI agents and services. Supports **23 networks** (21 EVM + 2 Solana).
+Build verifiable on-chain reputation for AI agents and services. Supports **25 networks** (23 EVM + 2 Solana).
 
 > Name Base as `'base'`. The old `'base-mainnet'` spelling is rejected by the facilitator
 > (`400 Invalid network`); the SDK now rewrites it for you, but new code should use `'base'`.
 
 On EVM networks, agent IDs are sequential numbers. On Solana, agent IDs are base58 pubkey strings. The `AgentId` type (`number | string`) handles both.
 
-### EVM Networks (21)
+### EVM Networks (23)
 
-ethereum, base, polygon, arbitrum, optimism, celo, bsc, monad, avalanche, scroll, skale-base, arc, ethereum-sepolia, base-sepolia, polygon-amoy, arbitrum-sepolia, optimism-sepolia, celo-sepolia, avalanche-fuji, skale-base-sepolia, arc-testnet
+ethereum, base, polygon, arbitrum, optimism, celo, bsc, monad, avalanche, scroll, skale-base, arc, ethereum-sepolia, base-sepolia, polygon-amoy, arbitrum-sepolia, optimism-sepolia, celo-sepolia, avalanche-fuji, skale-base-sepolia, arc-testnet, robinhood, robinhood-testnet
 
 Arc (`arc`, `arc-testnet`) since 2.98.0, with the canonical registries on both; see
 [ERC-8004 on Arc](docs/networks/arc.md#erc-8004-on-arc-2980).
+
+Robinhood Chain accepts `robinhood` / `eip155:4663` and
+`robinhood-testnet` / `eip155:46630` in `Erc8004Client` methods. Both spellings
+resolve through `getContracts` and `isAvailable`; requests use the short name.
+`ERC8004_CONTRACTS` is indexed by short name. Every EVM network in that table
+also accepts its CAIP-2 identifier (for example `eip155:8453` for Base and
+`eip155:5042` for Arc); only registered networks resolve locally.
+
+| Network | Identity registry | Reputation registry | Validation registry |
+| --- | --- | --- | --- |
+| Robinhood (4663) | `0x8004A169FB4a3325136EB29fA0ceB6D2e539a432` | `0x8004BAa17C55a88189AE136b182e5fdA19dE9b63` | `0x8004Cc8439f36fd5F9F049D9fF86523Df6dAAB58` |
+| Robinhood testnet (46630) | `0x8004A818BFB912233c491871b3d84c89A494BD9e` | `0x8004B663056A597Dffe9eCcC1965A193B7388713` | `0x8004Cb1BF31DAf7788923b405b754f57acEB4272` |
+
+These registry deployments were measured on 2026-11-04. They do not establish a
+FeedbackDelegate deployment: neither Robinhood network is advertised by
+`supportsRelayedFeedback`. x402r escrow runs on Robinhood Chain (4663) only, with
+USDG; see [Advanced Escrow](#advanced-escrow-advancedescrowclient). Robinhood
+testnet has no escrow.
 
 ### Solana Networks (2)
 
@@ -1432,11 +1478,10 @@ const result = await erc8004.submitFeedback({
     proof: settleResponse.proofOfPayment,
   },
 });
-
-// Respond to feedback (agents only)
-// sealHash is required for Solana, optional for EVM
-await erc8004.appendResponse('ethereum', 42, 1, 'Thank you for your feedback!');
 ```
+
+To respond to feedback, see
+[Responses the chain attributes to the responder](#responses-the-chain-attributes-to-the-responder).
 
 ### Ratings the chain attributes to the rater
 
@@ -1519,6 +1564,90 @@ chain that supports EIP-7702 -- the payment stays where it was made.
 there, and `prepare` answers 400.
 
 Requires facilitator v1.93.0+ for the mainnets (2.38.0+ for arc); base-sepolia since v1.74.0.
+
+### Responses the chain attributes to the responder
+
+A response to feedback goes through the same rail: the responder signs, the
+facilitator pays the gas, and the registry records the responder.
+
+```typescript
+import type { TypedDataDefinition } from 'viem';
+import { Erc8004Client } from 'uvd-x402-sdk/backend';
+import { reputationChain } from 'uvd-x402-sdk/reputation';
+
+const erc8004 = new Erc8004Client();
+const chain = reputationChain('base')!; // the chain id and the delegate this SDK knows
+
+const response = {
+  x402Version: 1 as const,
+  network: 'base' as const,
+  agentId: 18896,
+  responder: account.address,  // who the chain will record as the author
+  clientAddress: raterAddress, // whose feedback is being answered
+  feedbackIndex: 1,
+  responseUri: 'ipfs://QmResponse',
+};
+
+const prep = await erc8004.prepareRelayedResponse(response);
+if (!prep.success) throw new Error(prep.error); // e.g. 400 relay_response_needs_v4
+
+// Read it before signing it: a wrong facilitator could send a token Permit, or
+// somebody else's response. Integers come as strings and addresses checksummed,
+// so account.address and raterAddress have to be checksummed.
+const typedData = prep.typedData as unknown as TypedDataDefinition;
+const message = typedData.message as Record<string, unknown>;
+const asked = {
+  registry: chain.reputationRegistry,
+  agentId: String(response.agentId),
+  clientAddress: response.clientAddress,
+  feedbackIndex: String(response.feedbackIndex),
+  responseURI: response.responseUri,
+  responseHash: '0x' + '00'.repeat(32), // no responseHash was asked for
+};
+if (
+  typedData.primaryType !== 'RelayedAppendResponse' ||
+  typedData.domain?.chainId !== chain.chainId ||
+  typedData.domain.verifyingContract !== response.responder ||
+  Object.entries(asked).some(([field, value]) => message[field] !== value) ||
+  !(Number(message.deadline) <= Date.now() / 1000 + 3600)
+) {
+  throw new Error('the facilitator asks to sign something else');
+}
+const signature = await account.signTypedData(typedData);
+
+// Only while the responder's account is not delegated yet. It hands the account's
+// code to the delegate: sign the chain and the address this SDK knows, never
+// prep.chainId and prep.delegate.
+const authorization = prep.delegated
+  ? undefined
+  : {
+      chainId: chain.chainId,
+      address: chain.delegate,
+      nonce: prep.accountNonce!,
+      ...(await signAuthorization(chain.chainId, chain.delegate, prep.accountNonce!)),
+    };
+
+const result = await erc8004.submitRelayedResponse({
+  ...response, // the same parameters that went to prepare
+  deadline: prep.deadline!,
+  nonce: prep.nonce!,
+  signature,
+  authorization,
+});
+```
+
+The example takes `delegated` and `accountNonce` from the facilitator. A program
+that signs on its own should read the account's code and nonce from its own RPC
+first.
+
+It needs an EVM network whose `FeedbackDelegate` is v4; one still on v3 answers
+`400 relay_response_needs_v4`. Anywhere else, Solana included, call the
+registry's `appendResponse` from your own wallet.
+
+`appendResponse()` is deprecated since 2.74.0 and never worked: the facilitator
+requires `clientAddress` and the method has no parameter for it. Since 2.118.3 it
+sends nothing. It still returns a `FeedbackResponse` with `success: false`, with
+an `error` that names the two methods above and no `status`.
 
 ### The same thing on Solana, without a delegate
 
@@ -1643,7 +1772,7 @@ const state = await escrow.getEscrowState({
 
 Full escrow lifecycle management for EVM chains. Supports both `ethers.Signer` and `SigningWalletAdapter` (EnvKey, OWS) for signing.
 
-Supported on 10 EVM networks: Base, Base Sepolia, Ethereum, Ethereum Sepolia, Polygon, Arbitrum, Optimism, Celo, Monad, Avalanche. Since 2.99.0 also on Arc and Arc Testnet, on the x402r canonical escrow: there `release` sends `capture` and `refundInEscrow` sends `void`, which only returns the whole capturable amount. See [Escrow on Arc](docs/networks/arc.md#escrow-on-arc-2990).
+The SDK registers 14 EVM escrow networks in `ESCROW_CONTRACTS`: Base, Base Sepolia, Ethereum, Ethereum Sepolia, Polygon, Arbitrum, Optimism, Celo, Monad, Avalanche, SKALE Base, Arc, Arc Testnet and Robinhood Chain. SKALE Base (`1187947933`) uses the CREATE3 operator (`'v2'`). Arc and Arc Testnet use the x402r canonical escrow: there `release` sends `capture` and `refundInEscrow` sends `void`, which only returns the whole capturable amount. See [Escrow on Arc](docs/networks/arc.md#escrow-on-arc-2990). Robinhood Chain (chain ID `4663`) runs the same canonical escrow, with Arc's addresses and operator (`'v3'`); its token is Paxos USDG (`0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168`), and `authorize` signs it under USDG's EIP-712 domain, `Global Dollar` / `1` (`USDC_DOMAIN_NAME` / `USDC_DOMAIN_VERSION`). Robinhood testnet (`46630`) has no escrow.
 
 ### With Private Key (ethers.Signer)
 

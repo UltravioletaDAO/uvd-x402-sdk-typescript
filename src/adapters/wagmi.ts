@@ -30,6 +30,7 @@
  * ```
  */
 
+import { bytesToHex, randomBytes } from '@noble/hashes/utils';
 import { getChainByName } from '../chains';
 import { createX402V1Header, createX402V2Header, encodeX402Header, validateRecipient } from '../utils';
 import { X402Error } from '../types';
@@ -79,18 +80,7 @@ export interface WagmiPaymentOptions {
  * Generate a random 32-byte nonce as hex string
  */
 function generateNonce(): `0x${string}` {
-  const bytes = new Uint8Array(32);
-  if (typeof globalThis !== 'undefined' && globalThis.crypto?.getRandomValues) {
-    globalThis.crypto.getRandomValues(bytes);
-  } else if (typeof window !== 'undefined' && window.crypto?.getRandomValues) {
-    window.crypto.getRandomValues(bytes);
-  } else {
-    // Fallback for non-browser environments
-    for (let i = 0; i < 32; i++) {
-      bytes[i] = Math.floor(Math.random() * 256);
-    }
-  }
-  return ('0x' + Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('')) as `0x${string}`;
+  return ('0x' + bytesToHex(randomBytes(32))) as `0x${string}`;
 }
 
 /**

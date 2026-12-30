@@ -49,6 +49,9 @@ import { X402Error } from '../../types';
 import { chainToCAIP2, encodeBase64Json } from '../../utils';
 import { toAtomicUnits } from '../../utils/amount';
 
+export * from './escrow';
+export * from './ticket';
+
 // NEAR configuration
 const NEAR_CONFIG = {
   networkId: 'mainnet',
@@ -807,3 +810,10 @@ export class NEARProvider implements WalletAdapter {
 }
 
 export default NEARProvider;
+
+export * from './nep413';
+export * from './storage';
+export * from './events';
+export * from './registry';
+
+export * from './erc8004';

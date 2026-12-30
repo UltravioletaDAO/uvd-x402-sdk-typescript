@@ -324,7 +324,12 @@ export interface PaymentInfo {
 export interface X402PaymentOffer {
   /** Network exactly as the 402 wrote it (plain name or CAIP-2). */
   network: string;
-  /** SDK chain name the network resolved to, or null when unknown. */
+  /**
+   * SDK chain name the network resolved to, or null when unknown.
+   *
+   * `X402Client.fetch()` skips an offer on a network this SDK has no chain for,
+   * so every offer it hands to `select` carries one.
+   */
   chainName: string | null;
   /** Token contract address the resource wants paid, when it named one. */
   asset?: string;
@@ -646,6 +651,15 @@ export const CAIP2_IDENTIFIERS: Record<string, string> = {
   'robinhood-testnet': 'eip155:46630',
   arc: 'eip155:5042',
   'arc-testnet': 'eip155:5042002',
+  // ERC-8004 testnets without a payment-chain configuration. Keep their
+  // identifiers here so chainToCAIP2 is the shared source for network aliases.
+  'ethereum-sepolia': 'eip155:11155111',
+  'base-sepolia': 'eip155:84532',
+  'polygon-amoy': 'eip155:80002',
+  'arbitrum-sepolia': 'eip155:421614',
+  'optimism-sepolia': 'eip155:11155420',
+  'celo-sepolia': 'eip155:11142220',
+  'avalanche-fuji': 'eip155:43113',
   // SVM chains
   solana: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
   fogo: 'svm:fogo',
