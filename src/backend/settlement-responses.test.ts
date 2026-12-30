@@ -1,5 +1,6 @@
+import { Hono } from 'hono';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AdvancedEscrowClient, createFetchPaywall, createPaymentMiddleware, facilitatorFetch, FacilitatorClient } from './index';
+import { AdvancedEscrowClient, createFetchPaywall, createHonoMiddleware, createPaymentMiddleware, facilitatorFetch, FacilitatorClient } from './index';
 import type { PaymentRequirements, ProofOfPayment, SettleResponse } from './index';
 import { createPurchaseContext, purchaseContextHeader } from '../receipts';
 import type { X402Header } from '../types';
@@ -267,6 +268,136 @@ describe('settlement diagnostics', () => {
       expect(unbound.errorReason).toBeUndefined();
     },
   );
+});
+
+describe('verification replay diagnostics', () => {
+  const code = 'transaction_already_submitted';
+  const reference = REF.toUpperCase();
+  const raw = code + reference + '  ';
+  const replayed = { 'Idempotent-Replayed': ' TRUE ' };
+
+  it.each(['Express', 'Hono', 'fetch'] as const)('projects the reference to the original purchase through %s', async framework => {
+    const context = purchaseContextHeader({
+      ...createPurchaseContext(), method: 'GET', url: RESOURCE, bodySha256: vectors.cases[0].receipt.request.bodySha256!,
+    });
+    const receipt = { ...vectors.cases[0].receipt, operation: 'verify', status: 'verified', settlement: null };
+    const next = vi.fn(() => new Response('paid'));
+    const app = new Hono();
+    app.use('*', createHonoMiddleware({
+      accepts: [{ network: 'base', asset: ASSET, amount: '10000', payTo: PAY_TO }], facilitatorUrl: FACILITATOR,
+    }) as never);
+    app.get('*', next);
+    const express = createPaymentMiddleware(
+      () => ({ amount: '0.01', recipient: PAY_TO, resource: RESOURCE, chainName: 'base' }),
+      { facilitatorUrl: FACILITATOR },
+    );
+    for (const [bound, marked] of [[false, true], [true, true], [false, false]]) {
+      const request = stubFacilitator(200, { isValid: false, errorReason: raw, receipt }, 'verify', marked ? replayed : {});
+      const headers = { 'x-payment': PAYMENT, ...(bound ? { 'x-uvd-purchase': context } : {}) };
+      let response: Response;
+      if (framework === 'Express') {
+        const outputHeaders = new Headers();
+        const set = (values: Record<string, string>) => new Headers(values).forEach((value, key) => outputHeaders.set(key, value));
+        const json = vi.fn();
+        const status = vi.fn((_code: number) => ({ json, set }));
+        await express({ headers, method: 'GET', originalUrl: RESOURCE }, { status, set }, next);
+        response = Response.json(json.mock.calls[0][0], { status: status.mock.calls[0][0], headers: outputHeaders });
+      } else {
+        const buyerRequest = new Request(RESOURCE, { headers });
+        response = await (framework === 'Hono' ? app.fetch(buyerRequest) : paywall(buyerRequest));
+      }
+
+      const visibleCode = marked && !bound ? code : raw;
+      expect(response.status).toBe(409);
+      expect(response.headers.has('Retry-After')).toBe(false);
+      const answer = await response.json();
+      expect(answer).toMatchObject({ reason: visibleCode, retryable: false, safeToReplay: false });
+      const propagated = Buffer.from(response.headers.get('Payment-Response') ?? '', 'base64').toString();
+      expect(JSON.parse(propagated)).toMatchObject({ receipt, errorCode: visibleCode });
+      if (marked && !bound) expect(JSON.stringify(answer) + propagated).not.toContain(reference.trim());
+      expect(request.mock.calls.map(([url, init]) => [url, init.method])).toEqual([[`${FACILITATOR}/verify`, 'POST']]);
+      expect(next).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each(['diagnosticCode', 'refusalReason'] as const)('keeps the replayed verify receipt with %s under its binding', async field => {
+    const receipt = { ...vectors.cases[0].receipt, [field]: raw };
+    stubFacilitator(200, { isValid: false, errorReason: raw, receipt }, 'verify', replayed);
+    const client = new FacilitatorClient({ baseUrl: FACILITATOR });
+    expect(await client.verify(HEADER, REQUIREMENTS)).toMatchObject({ receipt: null, errorCode: code });
+    expect(await client.verify(HEADER, REQUIREMENTS, { idempotencyKey: 'original-merchant-key' }))
+      .toMatchObject({ receipt, errorCode: raw });
+  });
+
+  it.each([200, 429])('projects the combined verification failure on HTTP %i', async status => {
+    const request = stubFacilitator(status, { isValid: false, errorReason: raw, receipt: {} }, 'verify', replayed);
+    const client = new FacilitatorClient({ baseUrl: FACILITATOR });
+    const result = await client.verifyAndSettle(HEADER, REQUIREMENTS);
+    expect(result).toMatchObject({ verified: false, settled: false, errorCode: code, retryable: false, safeToReplay: false });
+    expect(JSON.stringify(result)).not.toContain(reference.trim());
+    expect(request.mock.calls.map(([url, init]) => [url, init.method])).toEqual([[`${FACILITATOR}/verify`, 'POST']]);
+
+    const bound = await client.verifyAndSettle(HEADER, REQUIREMENTS, { idempotencyKey: 'original-merchant-key' });
+    expect(bound).toMatchObject({ verified: false, settled: false, errorCode: raw, retryable: false, safeToReplay: false });
+  });
+
+  it('treats a null key from JavaScript as fresh for verify and verifyAndSettle', async () => {
+    stubFacilitator(200, { isValid: false, errorReason: raw }, 'verify', replayed);
+    const client = new FacilitatorClient({ baseUrl: FACILITATOR });
+    const options = { idempotencyKey: null as unknown as string };
+    expect(await client.verify(HEADER, REQUIREMENTS, options)).toMatchObject({ errorCode: code });
+    expect(await client.verifyAndSettle(HEADER, REQUIREMENTS, options)).toMatchObject({ errorCode: code });
+  });
+
+  it('does not promote an opaque error code when removing its reference', async () => {
+    stubFacilitator(200, { isValid: false, errorCode: 'authorization_in_flight' + REF }, 'verify', replayed);
+    const response = await paywall(new Request(RESOURCE, { headers: { 'X-PAYMENT': PAYMENT } }));
+    expect(response.status).toBe(402);
+    expect(await response.text()).not.toContain(REF.trim());
+  });
+});
+
+describe('settlement receipt and protocol diagnostics', () => {
+  it.each(['transaction_already_submitted' + REF, ' TransactionAlreadySubmitted ' + REF.toUpperCase()])(
+    'stops settlement replays on HTTP 429 when the receipt diagnostic is %j', async diagnosticCode => {
+      const receipt = { ...vectors.cases[0].receipt, operation: 'settle', status: 'unknown', settlement: null, diagnosticCode };
+      const { answer, decision, result } = await observe(429, { success: false, receipt });
+      expect(decision).toEqual(OUTCOMES.A);
+      expect(result).toMatchObject({ receipt, errorCode: 'settlement_unconfirmed', retryable: false, safeToReplay: false });
+      expect(answer).not.toHaveProperty('transaction');
+    },
+  );
+
+  const diagnosticCode = 'transaction_already_submitted' + REF;
+  it.each([
+    { operation: 'verify' }, { requestHash: 'invalid' }, { diagnosticCode: undefined, refusalReason: diagnosticCode },
+    { diagnosticCode: null }, { diagnosticCode: '' }, { diagnosticCode: '　' }, { diagnosticCode: 'receipt_other' + REF },
+  ])('retains the 429 policy for a receipt without a settlement submission diagnostic %j', async fields => {
+    const receipt = { ...vectors.cases[0].receipt, operation: 'settle', status: 'unknown', settlement: null, diagnosticCode, ...fields };
+    const { decision } = await observe(429, { success: false, receipt });
+    expect(decision).toEqual(OUTCOMES.D);
+  });
+
+  it('preserves the 429 verify retry policy with a pending settle receipt diagnostic', async () => {
+    const receipt = { ...vectors.cases[0].receipt, operation: 'settle', status: 'pending', settlement: null, diagnosticCode };
+    const fetchImpl = vi.fn(async () => Response.json({ receipt }, { status: 429 }));
+    const { error } = await facilitatorFetch(`${FACILITATOR}/verify`, { method: 'POST' }, {
+      timeoutMs: 500, fetchImpl, sleepImpl: async () => {},
+    });
+    expect(error).toMatchObject({ retryable: true, safeToReplay: true });
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+  });
+
+  const protocolCodes = [[400, 'receipt_request_not_supported'], [400, 'reserved_idempotency_key'], [409, 'receipt_resource_mismatch']] as const;
+  const protocolCases = protocolCodes.flatMap(([status, code]) =>
+    FIELDS.flatMap(field => ['', REF].map(suffix => [status, code, field, suffix] as const)),
+  );
+  it.each(protocolCases)('retains protocol diagnostic on HTTP %i %s via %s with suffix %j', async (status, code, field, suffix) => {
+    const raw = code + suffix;
+    const { decision, result } = await observe(status, { success: false, [field]: raw });
+    expect(decision).toEqual(OUTCOMES.A);
+    expect(result.errorReason).toBe(raw);
+  });
 });
 
 describe('payment response fields', () => {

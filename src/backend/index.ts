@@ -1196,6 +1196,35 @@ export interface FacilitatorCallOptions {
   idempotencyKey?: string;
 }
 
+// A key generated for both steps of this call cannot bind an earlier purchase.
+const FRESH_VERIFICATION_KEY = Symbol('fresh verification key');
+
+function createFacilitatorBinding(options: FacilitatorCallOptions) {
+  return {
+    ...options,
+    idempotencyKey: checkIdempotencyKey(options.idempotencyKey ?? createIdempotencyKey()),
+    ...(options.idempotencyKey == null ? { [FRESH_VERIFICATION_KEY]: true } : {}),
+  };
+}
+
+function projectUnboundVerificationReplay(result: VerifyResponse): VerifyResponse {
+  const { isValid, invalidReason, reason, errorCode, payer, network, receipt, idempotencyKey } = result;
+  const projectedCode = typeof errorCode === 'string' ? stripSettlementReference(errorCode) : undefined;
+  const privateReceipt = [receipt?.diagnosticCode, receipt?.refusalReason].some(code =>
+    typeof code === 'string' && stripSettlementReference(code) !== code,
+  );
+  // Use the typed response fields so wire aliases cannot reintroduce the reference in PAYMENT-RESPONSE.
+  return {
+    isValid, payer, network, idempotencyKey,
+    ...carryFailureFields(result),
+    invalidReason: typeof invalidReason === 'string' ? stripSettlementReference(invalidReason) : undefined,
+    reason: typeof reason === 'string' ? stripSettlementReference(reason) : undefined,
+    // Keep reconciliation codes recognizable without promoting an opaque diagnostic to a policy code.
+    errorCode: projectedCode === errorCode || isPaymentReconciliationCode(errorCode) ? projectedCode : undefined,
+    receipt: privateReceipt ? null : receipt,
+  };
+}
+
 /** Headers of a `/verify` or `/settle` call: the payment's binding travels on both. */
 function facilitatorHeaders(idempotencyKey: string, receiptContext?: string): Record<string, string> {
   return {
@@ -1334,6 +1363,8 @@ export class FacilitatorClient {
     options: FacilitatorCallOptions = {},
   ): Promise<VerifyResponse> {
     const idempotencyKey = checkIdempotencyKey(options.idempotencyKey ?? createIdempotencyKey());
+    const unbound = !options.receiptContext &&
+      (options.idempotencyKey == null || FRESH_VERIFICATION_KEY in options);
     // Not `buildVerifyRequest` any more. That one only speaks v1, so a seller
     // advertising CAIP-2 -- which this SDK's own Hono middleware does by itself
     // -- could not reach the facilitator at all: the body came back 400 with
@@ -1345,6 +1376,8 @@ export class FacilitatorClient {
     );
 
     let decoded: unknown;
+    let replayed = false;
+    const forBinding = (result: VerifyResponse) => unbound && replayed ? projectUnboundVerificationReplay(result) : result;
     try {
       const { response, error } = await facilitatorFetch(
         `${this.baseUrl}/verify`,
@@ -1356,30 +1389,32 @@ export class FacilitatorClient {
         { timeoutMs: this.timeout, retries: this.retries, fetchImpl: stackKeyFetcher(this) },
       );
 
+      replayed = isReplayed(response);
       if (error) {
         // `isValid: false` is unavoidable -- nothing was validated -- but it is
         // no longer the whole story. A caller that answers 402 on this without
         // reading `retryable` tells the buyer their payment was REFUSED and
         // asks them to sign another one, for a payment the facilitator never
         // looked at. That is the double-charge this field exists to prevent.
-        return {
+        return forBinding({
           isValid: false,
-          invalidReason: error.error,
+          // The legacy HTTP message embeds the raw body, including diagnostics in wire aliases.
+          invalidReason: unbound && replayed ? 'Payment verification failed' : error.error,
           ...failureFields(error),
           receipt: receiptFromErrorBody(error.body),
           idempotencyKey,
-        };
+        });
       }
 
       const result = await response.json();
       decoded = result;
       const verified = { ...result, ...admittedVerdict(result), receipt: parseFacilitatorReceipt(result.receipt), idempotencyKey };
-      return result.isValid === false ? { ...verified, ...paymentReconciliationFields(result) } : verified;
+      return forBinding(result.isValid === false ? { ...verified, ...paymentReconciliationFields(result) } : verified);
     } catch (error) {
       // A thrown error is a transport failure (timeout, DNS, connection reset).
       // No verdict was reached either, so it is retryable for exactly the same
       // reason a 503 is -- and it used to be reported as an invalid payment.
-      return {
+      return forBinding({
         isValid: false,
         invalidReason: error instanceof Error ? error.message : 'Unknown error',
         retryable: true,
@@ -1387,7 +1422,7 @@ export class FacilitatorClient {
         retryAfterSeconds: DEFAULT_RETRY_AFTER_SECONDS,
         idempotencyKey,
         ...paymentReconciliationFields(decoded),
-      };
+      });
     }
   }
 
@@ -1576,8 +1611,8 @@ export class FacilitatorClient {
       idempotencyKey: string;
     } & FacilitatorFailureFields
   > {
-    const unbound = options.idempotencyKey === undefined && !options.receiptContext;
-    const binding = { ...options, idempotencyKey: checkIdempotencyKey(options.idempotencyKey ?? createIdempotencyKey()) };
+    const binding = createFacilitatorBinding(options);
+    const unbound = FRESH_VERIFICATION_KEY in binding && !binding.receiptContext;
     const { idempotencyKey } = binding;
     // Verify first
     const verifyResult = await this.verify(paymentHeader, requirements, binding);
@@ -2557,7 +2592,7 @@ export function createPaymentMiddleware(
       }
     } catch { res.status(400).json({ error: 'receipt_context_mismatch' }); return; }
     // One key for this payment's verify, settle and their retries.
-    const binding = { idempotencyKey: createIdempotencyKey(), receiptContext };
+    const binding = createFacilitatorBinding({ receiptContext });
     const verifyResult = await client.verify(payment, requirements, binding);
     setExpressPaymentHeaders(res, verifyResult);
 
@@ -2885,7 +2920,7 @@ function createAcceptsPaymentGate(input: HonoMiddlewareOptions) {
       }
     } catch { return reply(400, { error: 'receipt_context_mismatch' }); }
     // One key for this payment's verify, settle and their retries.
-    const binding = { idempotencyKey: createIdempotencyKey(), receiptContext };
+    const binding = createFacilitatorBinding({ receiptContext });
     const verifyResult = await client.verify(parsed, requirement, binding);
     hooks.onResult(verifyResult);
     if (!verifyResult.isValid) {

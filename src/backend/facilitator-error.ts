@@ -366,6 +366,7 @@ const SETTLEMENT_DIAGNOSTIC_CODES = new Set([
   ...WRITER_LEASE_REASONS, AUTHORIZATION_IN_FLIGHT, 'idempotency_key_conflict',
   'invalid_address', 'invalid_request_body', 'invalid_signature', 'invalid_exact_evm_payload_signature',
   'contract_call_failed', 'receipt_other',
+  'receipt_request_not_supported', 'reserved_idempotency_key', 'receipt_resource_mismatch',
   'settlement_in_progress', 'idempotency_store_unavailable', 'receipt_store_unavailable',
   'upstream_rpc_unavailable', 'upstream_nonce_or_mempool', 'upstream_rate_limited', 'facilitator_signer_unfunded',
 ]);
@@ -435,8 +436,9 @@ function receiptReportsSubmission(value: unknown, operation: 'verify' | 'settle'
   try {
     const receipt = parseFacilitatorReceipt(value);
     const id = receipt?.settlement?.id;
-    return receipt?.operation === 'settle' && (operation === 'settle' || receipt.status === 'confirmed') &&
-      typeof id === 'string' && id.trim() !== '';
+    if (receipt?.operation !== 'settle') return false;
+    if (operation === 'settle' && isPaymentReconciliationCode(receipt.diagnosticCode)) return true;
+    return (operation === 'settle' || receipt.status === 'confirmed') && typeof id === 'string' && id.trim() !== '';
   } catch {
     return false;
   }
