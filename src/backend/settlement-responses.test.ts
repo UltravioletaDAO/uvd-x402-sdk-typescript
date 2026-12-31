@@ -115,6 +115,95 @@ async function observe(
 
 afterEach(() => vi.unstubAllGlobals());
 
+describe.each(['releaseViaFacilitator', 'refundViaFacilitator'] as const)('%s escrow transaction hash', operation => {
+  const hash = '0x' + 'aB'.repeat(32);
+  const reason = 'settlement_unconfirmed' + REF;
+
+  function settle() {
+    const client = new AdvancedEscrowClient({ getAddress: async () => PAYER }, {
+      chainId: 8453, facilitatorUrl: FACILITATOR,
+    });
+    return client[operation](client.buildPaymentInfo(PAY_TO, '10000', 'micro'));
+  }
+
+  describe.each([200, 502])('HTTP %i', status => {
+    it('keeps a valid hash while reporting failure', async () => {
+      const request = stubFacilitator(status, { success: false, transaction: hash, errorReason: reason }, 'settle');
+      expect(await settle()).toMatchObject({
+        success: false, error: reason, transaction: hash, transactionHash: hash, retryable: false, safeToReplay: false,
+      });
+      expect(request).toHaveBeenCalledTimes(1);
+    });
+
+    it('omits the hash when transaction is missing', async () => {
+      stubFacilitator(status, { success: false, errorReason: reason }, 'settle');
+      const result = await settle();
+      expect(result).toMatchObject({ success: false, error: reason });
+      expect(result).not.toHaveProperty('transactionHash');
+    });
+
+    it.each([
+      ['null', null],
+      ['empty', ''],
+      ['blank', ' '],
+      ['prefix only', '0x'],
+      ['number', 123],
+      ['boolean', false],
+      ['array', [hash]],
+      ['missing prefix', hash.slice(2)],
+      ['uppercase prefix', '0X' + hash.slice(2)],
+      ['leading space', ' ' + hash],
+      ['trailing space', hash + ' '],
+      ['trailing newline', hash + '\n'],
+      ['too short', hash.slice(0, -1)],
+      ['too long', hash + '0'],
+      ['non-hex digit', hash.slice(0, -1) + 'g'],
+      ['Unicode digit', hash.slice(0, -1) + '\uFF11'],
+    ])('omits transactionHash for an invalid transaction (%s)', async (_name, transaction) => {
+      stubFacilitator(status, { success: false, transaction, errorReason: reason }, 'settle');
+      const result = await settle();
+      expect(result).toMatchObject({ success: false, error: reason });
+      expect(result).not.toHaveProperty('transactionHash');
+      if (typeof transaction === 'string' && transaction.trim()) {
+        expect(result.transaction).toBe(transaction);
+      }
+    });
+
+    it.each([{ transaction: { hash } }, { txHash: hash }])('keeps legacy transaction evidence for %j', async fields => {
+      stubFacilitator(status, { success: false, errorReason: reason, ...fields }, 'settle');
+      const result = await settle();
+      expect(result).toMatchObject({ success: false, error: reason, transaction: hash });
+      expect(result).not.toHaveProperty('transactionHash');
+    });
+
+    it.each([undefined, null, 0])('requires explicit false to keep a failed transaction hash (%s)', async success => {
+      stubFacilitator(status, { success, transaction: hash, errorReason: reason }, 'settle');
+      const result = await settle();
+      expect(result).toMatchObject({ success: false, error: reason, transaction: hash });
+      expect(result).not.toHaveProperty('transactionHash');
+    });
+  });
+
+  it('returns the hash on success', async () => {
+    stubFacilitator(200, { success: true, transaction: hash }, 'settle');
+    expect(await settle()).toEqual({ success: true, transactionHash: hash });
+  });
+
+  it('reports an HTTP failure even when the body reports success', async () => {
+    stubFacilitator(502, { success: true, transaction: hash, errorReason: reason }, 'settle');
+    const result = await settle();
+    expect(result).toMatchObject({ success: false, error: reason, status: 502, transaction: hash });
+    expect(result).not.toHaveProperty('transactionHash');
+  });
+
+  it('reports a transport error without a hash', async () => {
+    const request = vi.fn().mockRejectedValue(new TypeError('connection closed'));
+    vi.stubGlobal('fetch', request);
+    expect(await settle()).toEqual({ success: false, error: 'connection closed' });
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('settlement response matrix', () => {
   it.each(STATUSES.flatMap(status => FIELDS.map(field => [status, field] as const)))('HTTP %i with %s', async (status, field) => {
     const row = BASELINE[status][field === 'error' ? 0 : 1].split(' ');
