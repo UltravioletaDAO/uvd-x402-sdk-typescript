@@ -1835,6 +1835,10 @@ await client.releaseViaFacilitator(paymentInfo);
 await client.refundViaFacilitator(paymentInfo);
 ```
 
+Check `result.success` for the outcome. A failed release or refund can include
+`transactionHash` when the facilitator supplies a valid EVM hash. Use it to look
+up the receipt before treating the operation as complete or retrying it.
+
 ### Recovering an EXPIRED escrow
 
 A release attempted after `authorizationExpiry` reverts with

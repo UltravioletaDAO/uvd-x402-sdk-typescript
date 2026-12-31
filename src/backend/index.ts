@@ -1,7 +1,7 @@
 import { parseFacilitatorReceipt, receiptFromErrorBody, mergePaymentResponseHeaders, paymentResponseHeaders, validatePurchaseContext, type FacilitatorReceipt } from "../receipts";
 import { bytesToHex, randomBytes } from '@noble/hashes/utils';
 export * from "../receipts";
-import { parseUnits } from 'ethers';
+import { isHexString, parseUnits } from 'ethers';
 import { buildHederaRequirements, type HederaNetwork } from '../providers/hedera';
 /**
  * uvd-x402-sdk - Backend Utilities
@@ -7715,6 +7715,7 @@ export interface AdvancedAuthorizationResult {
  */
 export interface AdvancedTransactionResult extends FacilitatorFailureFields {
   success: boolean;
+  /** A failed gasless release or refund can include a hash for receipt lookup. Check `success` for the outcome. */
   transactionHash?: string;
   gasUsed?: number;
   /**
@@ -7727,6 +7728,52 @@ export interface AdvancedTransactionResult extends FacilitatorFailureFields {
    * escrow, recoverable.
    */
   error?: string;
+}
+
+async function readEscrowLifecycleResult(
+  response: Response,
+  failure: FacilitatorErrorInfo | undefined,
+  action: 'Release' | 'Refund',
+): Promise<AdvancedTransactionResult> {
+  let result;
+  if (failure) {
+    try {
+      result = JSON.parse(failure.body);
+    } catch { /* keep the HTTP error for a non-JSON body */ }
+  } else {
+    result = await response.json();
+  }
+
+  if (!failure && result.success) {
+    return {
+      success: true,
+      transactionHash: result.transaction || result.transactionHash || result.transaction_hash,
+    };
+  }
+
+  const transaction = result?.transaction;
+  const hash = result?.success === false && isHexString(transaction, 32) ? { transactionHash: transaction } : {};
+  if (failure) {
+    return {
+      ...hash,
+      success: false,
+      error: settlementErrorReason(result) ?? failure.error,
+      ...failureFields(failure),
+    };
+  }
+
+  const evidence = paymentReconciliationFields(result, 'settle');
+  return {
+    ...evidence,
+    ...hash,
+    success: false,
+    error:
+      settlementErrorReason(result) ||
+      result.errorReason ||
+      result.error ||
+      evidence?.errorCode ||
+      `${action} refused with no reason (HTTP ${response.status}, body keys: ${Object.keys(result ?? {}).sort().join(', ') || 'none'})`,
+  };
 }
 
 /**
@@ -8541,7 +8588,7 @@ export class AdvancedEscrowClient {
    * await client.authorize(pi);
    * // Worker completes task...
    * const result = await client.releaseViaFacilitator(pi);
-   * console.log(result.transactionHash);
+   * if (result.success) console.log(result.transactionHash);
    * ```
    *
    * @example Signed release (the payer proves the release is theirs to ask for)
@@ -8629,35 +8676,7 @@ export class AdvancedEscrowClient {
           },
           { timeoutMs: this.timeout, retries: this.retries, fetchImpl: stackKeyFetcher(this) },
         );
-        if (error) {
-          return {
-            success: false, error: readSettlementErrorReason(error.body) ?? error.error, ...failureFields(error),
-          };
-        }
-        const result = await response.json();
-
-        if (result.success) {
-          return {
-            success: true,
-            transactionHash: result.transaction || result.transactionHash || result.transaction_hash,
-          };
-        }
-        // Parity with the Python SDK (2026-08-22): a last-resort message that
-        // says only "Release failed" is the same dead end as an empty string —
-        // name the status and what the body DID carry so the caller has a
-        // thread to pull. Divergence between the two SDKs is exactly what let
-        // the escrow-window bug live in one of them for weeks.
-        const evidence = paymentReconciliationFields(result, 'settle');
-        return {
-          ...evidence,
-          success: false,
-          error:
-            settlementErrorReason(result) ||
-            result.errorReason ||
-            result.error ||
-            evidence?.errorCode ||
-            `Release refused with no reason (HTTP ${response.status}, body keys: ${Object.keys(result ?? {}).sort().join(', ') || 'none'})`,
-        };
+        return await readEscrowLifecycleResult(response, error, 'Release');
       } catch (fetchErr: any) {
         // On timeout, check on-chain state as fallback
         if (fetchErr.name === 'AbortError') {
@@ -8794,30 +8813,7 @@ export class AdvancedEscrowClient {
           },
           { timeoutMs: this.timeout, retries: this.retries, fetchImpl: stackKeyFetcher(this) },
         );
-        if (error) {
-          return {
-            success: false, error: readSettlementErrorReason(error.body) ?? error.error, ...failureFields(error),
-          };
-        }
-        const result = await response.json();
-
-        if (result.success) {
-          return {
-            success: true,
-            transactionHash: result.transaction || result.transactionHash || result.transaction_hash,
-          };
-        }
-        const evidence = paymentReconciliationFields(result, 'settle');
-        return {
-          ...evidence,
-          success: false,
-          error:
-            settlementErrorReason(result) ||
-            result.errorReason ||
-            result.error ||
-            evidence?.errorCode ||
-            `Refund refused with no reason (HTTP ${response.status}, body keys: ${Object.keys(result ?? {}).sort().join(', ') || 'none'})`,
-        };
+        return await readEscrowLifecycleResult(response, error, 'Refund');
       } catch (fetchErr: any) {
         // On timeout, check on-chain state as fallback
         if (fetchErr.name === 'AbortError') {
